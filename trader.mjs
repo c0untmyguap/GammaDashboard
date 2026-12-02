@@ -212,8 +212,10 @@ function closePos(p, valueExit, reason, extraFees) {
   log(`${HL[p.horizon]}: CLOSE ${p.lots}× ${p.name} — ${reason} — ${pl >= 0 ? '+' : '-'}$${Math.abs(pl).toFixed(0)} (${(rec.ror * 100).toFixed(0)}% of risk).`);
 }
 
-function manage(c) {
+// canExit = false only updates marks (used after the close, when no exit could be filled)
+function manage(c, canExit = true) {
   for (const p of [...state.positions]) {
+    if (p.expMs <= Date.now()) continue; // expired: only settle() may close it, at the expiration-day close
     const val = valueLot(c.mkt, p.legs);
     const plLot = val - p.costLot;
     const feesLot = contractsPerLot(p.legs) * CFG.feePerContract * 2;
@@ -222,7 +224,7 @@ function manage(c) {
     p.markedAt = Date.now();
     p.markSpot = c.mkt.spot;
     const probe = { t: { id: p.strat }, cost: p.costLot, st: { maxProfit: p.maxProfitLot, unlimitedUp: p.unlimitedUp }, risk: p.riskLot };
-    if (Bot.exitHit(probe, plLot, feesLot)) closePos(p, val - slipPerLot(p.legs), plLot > 0 ? 'profit target' : 'stop');
+    if (canExit && Bot.exitHit(probe, plLot, feesLot)) closePos(p, val - slipPerLot(p.legs), plLot > 0 ? 'profit target' : 'stop');
   }
 }
 
@@ -232,7 +234,7 @@ async function settle(c, date) {
   const closes = new Map((c.d1?.candles || []).map((k) => [new Date((k.time + (c.d1.gmtoffset || 0)) * 1000).toISOString().slice(0, 10), k.close]));
   for (const p of due) {
     const d = new Date(p.expMs).toISOString().slice(0, 10);
-    const px = d === date ? c.mkt.spot : closes.get(d);
+    const px = closes.get(d) ?? (d === date ? c.mkt.spot : null); // official close first; live quotes move after hours
     if (px == null) continue;
     // expiring legs settle at intrinsic; any later-dated legs (diagonals) are closed at mids
     let val = 0, closingContracts = 0;
@@ -259,15 +261,15 @@ export async function tick(force = false) {
     const c = await context();
     const tradingToday = String(c.mkt.quote.last_trade_time || '').startsWith(t.date);
     state.lastCheck = { t: now, spot: c.mkt.spot, chainTs: c.raw.timestamp, tradingToday, source: c.raw.source || 'cboe', delayed: c.raw.delayed !== false };
+    await settle(c, t.date); // expired positions first, so they free up risk and never get live-priced
     if (tradingToday || force) {
       if (t.hm < 16 * 60 || force) {
         if (!state.trainedOn[t.date]) await trainSession(c, t.date);
         manage(c);
         if (t.hm >= CFG.entryFrom || force) openTrades(c, t.date, force ? CFG.entryFrom : t.hm);
       }
-      if (t.hm >= 16 * 60 + 5) manage(c); // final marks at the close
+      if (t.hm >= 16 * 60 + 5) manage(c, false); // final marks at the close
     }
-    await settle(c, t.date);
     state.equity.push({ t: now, equity: equityNow(), realized: state.realized });
     if (state.equity.length > 5000) state.equity.splice(0, state.equity.length - 5000);
     save();

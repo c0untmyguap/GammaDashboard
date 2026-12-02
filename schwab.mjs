@@ -82,15 +82,33 @@ export function createSchwab({ dir, appKey, appSecret, callback = 'https://127.0
     return r.json();
   }
 
+  // Schwab rejects very large responses (a full SPX chain returns 502 TooBigBody), so a range that is too
+  // big is split in half until it fits. The ranges that worked are remembered per symbol for the next call.
+  const plans = new Map(); // "SPX|180" -> [[fromDay, toDay], ...]
+  async function chainParts(params, now, from, to) {
+    try {
+      const d = await get('/marketdata/v1/chains', { ...params, fromDate: ymd(now + from * 864e5), toDate: ymd(now + to * 864e5) });
+      return [{ from, to, d }];
+    } catch (e) {
+      if (!/TooBigBody|buffer overflow/i.test(e.message) || to <= from) throw e;
+      const m = Math.floor((from + to) / 2);
+      return [...await chainParts(params, now, from, m), ...await chainParts(params, now, m + 1, to)];
+    }
+  }
+
   // Option chain in the CBOE-compatible compact format used by the app.
   async function chain(sym, { days = 180 } = {}) {
     try {
       const now = Date.now();
-      const d = await get('/marketdata/v1/chains', {
-        symbol: INDEX[sym] || sym, contractType: 'ALL', strategy: 'SINGLE', range: 'ALL', includeUnderlyingQuote: 'true',
-        fromDate: ymd(now), toDate: ymd(now + days * 864e5),
-      });
-      if (d.status && d.status !== 'SUCCESS') throw new Error(`Schwab chain status ${d.status}`);
+      const params = { symbol: INDEX[sym] || sym, contractType: 'ALL', strategy: 'SINGLE', range: 'ALL', includeUnderlyingQuote: 'true' };
+      const key = `${sym}|${days}`;
+      await accessToken(); // refresh once before the parallel requests
+      const parts = (await Promise.all((plans.get(key) || (sym === 'SPX' && days === 180 ? [[0, 22], [23, 45], [46, 90], [91, 180]] : [[0, days]])).map(([a, b]) => chainParts(params, now, a, b)))).flat();
+      plans.set(key, parts.map((p) => [p.from, p.to]));
+      // a date range with no expirations can come back as a non-success status; that's only an error if nothing succeeded
+      const good = parts.map((p) => p.d).filter((x) => !x.status || x.status === 'SUCCESS');
+      if (!good.length) throw new Error(`Schwab chain status ${parts[0].d.status}`);
+      const d = { ...good[0], isDelayed: good.some((x) => x.isDelayed), callExpDateMap: Object.assign({}, ...good.map((x) => x.callExpDateMap)), putExpDateMap: Object.assign({}, ...good.map((x) => x.putExpDateMap)) };
       const out = toCompact(sym, d, now);
       lastOk = Date.now(); lastError = null;
       return out;
@@ -110,7 +128,7 @@ export function createSchwab({ dir, appKey, appSecret, callback = 'https://127.0
     };
   }
 
-  const authUrl = () => `${API}/v1/oauth/authorize?client_id=${encodeURIComponent(appKey || '')}&redirect_uri=${encodeURIComponent(callback)}`;
+  const authUrl = () => `${API}/v1/oauth/authorize?response_type=code&client_id=${encodeURIComponent(appKey || '')}&redirect_uri=${encodeURIComponent(callback)}`;
 
   return { configured, connected, connect, disconnect, chain, status, authUrl };
 }

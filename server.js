@@ -31,12 +31,14 @@ const UA = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKi
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
 const cache = new Map();
+const inflight = new Map(); // callers asking for the same thing at once share one request
 async function cached(key, ttlMs, fn) {
   const hit = cache.get(key);
   if (hit && Date.now() - hit.t < ttlMs) return hit.v;
-  const v = await fn();
-  cache.set(key, { t: Date.now(), v });
-  return v;
+  if (inflight.has(key)) return inflight.get(key);
+  const p = fn().then((v) => { cache.set(key, { t: Date.now(), v }); return v; }).finally(() => inflight.delete(key));
+  inflight.set(key, p);
+  return p;
 }
 
 // Index options live under a different CBOE file and several option roots (SPX monthlies + SPXW weeklies/dailies).
