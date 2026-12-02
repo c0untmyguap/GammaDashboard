@@ -8,6 +8,7 @@
 import { positionAt, netCost } from './strategies.js';
 import { yearsTo, clock } from './math.js';
 import { LEVEL_DEFS } from './levels.js';
+import { flowSignals } from './flow.js';
 
 const H = { daily: 'Intraday', weekly: 'Weekly', monthly: 'Monthly' };
 const lbl = (id) => LEVEL_DEFS.find((d) => d.id === id)?.label || id;
@@ -220,6 +221,9 @@ export function buildSignals(env) {
     s.detail = parts.length ? `${parts.join('; ')}.` : `No strong edge yet across ${mem.n} sessions.`;
   }
   out.push(s);
+
+  // SPX intraday flow (P/C divergence, AG/NG shifts, power strike); each is n/a until its own results earn a vote
+  out.push(...flowSignals(env.flow));
 
   return out.filter((x) => x.horizons.includes(horizon));
 }

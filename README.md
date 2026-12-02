@@ -60,7 +60,7 @@ GEX per strike = gamma × OI × 100 × S² × 1%, calls positive / puts negative
 ## Bot
 **Gamma is the main truth.** Gamma regime, distance to the flip and location vs the walls key the bot's learned memory, separately for Intraday (0–1 DTE), Weekly (~7 DTE) and Monthly (~30 DTE) horizons.
 
-**Confluence** (`public/js/confluence.js`): 17 signals vote for bull / bear / range / move theses and sell / buy premium: gamma regime, spot vs flip, location vs walls, stacked D/W/M levels, SPX gamma (regime and location, mapped to SPY), QQQ gamma, session VWAP, 2-day anchored VWAP, VWAP vs AVWAP, VWAP ≈ gamma-level zones, IV vs realized vol, VIX 1-year rank, put skew, term structure, intraday character, and level memory. Default conviction rule: 6+ agreeing signals with a gamma veto (no trade the gamma regime argues against).
+**Confluence** (`public/js/confluence.js`): 20 signals vote for bull / bear / range / move theses and sell / buy premium: gamma regime, spot vs flip, location vs walls, stacked D/W/M levels, SPX gamma (regime and location, mapped to SPY), QQQ gamma, session VWAP, 2-day anchored VWAP, VWAP vs AVWAP, VWAP ≈ gamma-level zones, IV vs realized vol, VIX 1-year rank, put skew, term structure, intraday character, level memory, and three SPX flow signals (below). Default conviction rule: 6+ agreeing signals with a gamma veto (no trade the gamma regime argues against).
 
 **Strategies** (`public/js/bot.js`): 19 templates built from the live levels, including 10 in the butterfly family (plain, iron, broken-wing, max-pain, and three flyagonals). A preference setting ranks the butterfly family higher.
 
@@ -71,6 +71,14 @@ GEX per strike = gamma × OI × 100 × S² × 1%, calls positive / puts negative
 **Paper trader** (`trader.mjs`): trains at 9:35 ET, opens the top conviction pick per horizon from 10:00 ET, marks positions every 5 minutes (2 on real-time data) on real chain mids, and settles at expiration. Max loss per trade 5% of equity, open risk ≤ 35%. Intraday (0DTE) entries only happen on real-time Schwab data; on 15-minute-delayed quotes the bot trades weekly and monthly only.
 
 **Known limits.** The Monte Carlo simulator encodes the gamma thesis (positive gamma pins, negative gamma trends), so what the bot learns from simulation reflects those assumptions. The dealer-positioning assumption behind GEX (dealers long calls, short puts) is a convention, not an observed fact. Treat results as unproven until the real-gamma backtest and a sample of 100+ paper trades say otherwise.
+
+## SPX flow signals
+`flow.mjs` saves a snapshot of the nearest SPX expiration every 3 minutes of the session (real-time Schwab data only) to `DATA_DIR/flow/`. `public/js/flow.js` turns them into three intraday signals ported from the P/C divergence and ES alert workbooks:
+- **P/C divergence**: new swing low with a lower put/call volume peak (bullish), or new swing high with a higher put/call low (bearish), with a 0-100 conviction score.
+- **AG / NG shift**: the strike with the largest absolute or net gamma moved 10+ points and held for 2 snapshots. /ES uses SPX levels plus basis, not /ES options. Net-gamma sign flips are logged but do not vote, because gamma regime is already a signal.
+- **Power strike**: projected pin for the close.
+
+A swing is only known 3 snapshots after it happens, so results are measured over the 30 minutes after confirmation. A signal shows as n/a and does not vote until it has enough results (30 events, or 20 sessions for power strike) and a hit rate clearly above a coin flip (about 62% at 30 results). Status: Bot tab and `/api/flow`. `FLOW=off` stops recording.
 
 ## Archive
 On every trading day the server saves the full SPY, SPX and QQQ option chains (with the computed gamma levels) at 10:00, 12:30 and 15:45 ET, and the day's 1-minute and 5-minute bars for SPY, SPX, QQQ, VIX and /ES at 16:20 ET, to `DATA_DIR/archive/YYYY-MM-DD/` (gzipped JSON, about 3–5 MB a day). After a few weeks this is the data for a backtest on real gamma levels. Progress shows in the Backtest tab and at `/api/archive`. The server must be running at those times; a missed snapshot is taken up to 90 minutes late.

@@ -5,6 +5,7 @@ import { computeLevels, groupExps, LEVEL_DEFS, GROUP_DEFS } from './levels.js';
 import { fmt, fmtExp, dte, yearsTo } from './math.js';
 import { vwapSeries, intradayProfile, realizedVol, vixStats, ivProfile } from './indicators.js';
 import { buildSignals, scoreTemplate, horizonLean, entryPlan, qualifies } from './confluence.js';
+import { flowSignals } from './flow.js';
 import * as Memory from './memory.js';
 import { runBacktest, summarize, fitSkew } from './backtest.js';
 import { C, upsertChart } from './chartutil.js';
@@ -59,7 +60,7 @@ async function loadAll(showBanner = true) {
     computeAll();
     Memory.snapshot(mkt, A.results);
     A.memStats = daily ? Memory.levelStats(mkt.symbol, daily.candles, daily.gmtoffset) : null;
-    await Promise.all([loadIndexGamma(), loadSource()]);
+    await Promise.all([loadIndexGamma(), loadSource(), loadFlow()]);
     if (stale()) return;
     if (P.groupsOn.spx === undefined) P.groupsOn.spx = true;
     renderToggles();
@@ -470,6 +471,28 @@ const minConf = () => +$('minConf').value;
 const flyPref = () => +$('flyPref').value;
 const convRules = (need = minConf()) => ({ minConf: need, maxConflicts: +$('maxConfl').value, gammaVeto: $('gammaVeto').checked });
 
+// SPX flow signals recorded by the server (P/C divergence, AG/NG shifts, power strike).
+async function loadFlow() {
+  A.flow = await fetch('/api/flow').then((r) => (r.ok ? r.json() : null)).catch(() => null);
+}
+
+function renderFlow() {
+  const F = A.flow;
+  if (!F) { $('flowTable').innerHTML = '<tbody><tr><td class="hint">Flow signals unavailable. Restart the server to turn them on.</td></tr></tbody>'; $('flowLog').innerHTML = ''; $('flowHint').textContent = ''; return; }
+  const time = (t) => new Date(t).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'America/New_York' });
+  const pts = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(1)} pts`;
+  const sigs = flowSignals(F);
+  $('flowTable').innerHTML = `<thead><tr><th>Signal</th><th>Right so far</th><th>Avg result</th><th>Status</th><th>Now</th></tr></thead><tbody>${[['div', 'pcdiv'], ['shift', 'agng'], ['ps', 'ps']].map(([k, id]) => {
+    const st = F.stats[k], s = sigs.find((x) => x.id === id);
+    return `<tr><td class="left"><b>${s.name}</b></td><td>${st.hits} of ${st.n}${st.n ? ` (${fmt.pct(st.rate, 0)})` : ''}</td><td>${st.n ? pts(st.avg) : '—'}</td>
+      <td class="${st.earned ? 'pos' : ''}">${st.earned ? 'Counts as a confluence' : st.n < st.need ? `Watching (${st.n}/${st.need})` : `Not counted (needs ${fmt.pct(st.needRate, 0)} right)`}</td><td class="left hint">${s.detail}</td></tr>`;
+  }).join('')}</tbody>`;
+  const ev = F.recent?.events || [];
+  const text = (e) => (e.kind === 'div' ? `${e.dir > 0 ? 'Bullish' : 'Bearish'} P/C divergence, conviction ${e.score} (${e.label}), swing ${e.swing.toFixed(0)} at ${time(e.swingT)}` : e.kind === 'shift' ? `${e.level} strike ${e.from} → ${e.to}` : `Net gamma turned ${e.to > 0 ? 'positive' : 'negative'}`);
+  $('flowLog').innerHTML = ev.length ? `<thead><tr><th>${F.recent.date}</th><th>Event</th><th>SPX</th><th>Result 30 min later</th></tr></thead><tbody>${[...ev].reverse().map((e) => `<tr><td>${time(e.t)}</td><td class="left">${text(e)}</td><td>${e.at.toFixed(1)}</td><td class="${e.out > 0 ? 'pos' : e.out < 0 ? 'neg' : ''}">${e.out == null ? '—' : pts(e.out)}</td></tr>`).join('')}</tbody>` : '';
+  $('flowHint').textContent = `${F.sessions} sessions, ${F.snapshots} snapshots · ${F.msg}`;
+}
+
 // Everything the confluence engine needs for one horizon.
 function botEnv(h) {
   const lv = A.results[h];
@@ -480,7 +503,7 @@ function botEnv(h) {
   const rv = h === 'daily' ? (A.ip?.rvIntraday || A.rv5) : h === 'weekly' ? avg(A.rv5, A.rv20) : A.rv20;
   const sm = A.mkt.spot * iv.atm * Math.sqrt(Math.max(yearsTo(exp), 1 / 365));
   const idx = { ...(A.idx || {}), map: A.idx?.spx && A.mkt.symbol === 'SPY' ? A.mkt.spot / A.idx.spx.spot : null };
-  return { S: A.mkt.spot, horizon: h, lv, all: A.results, ip: A.ip, iv, rv, vix: A.vix, mem: A.memStats, sm, exp, idx, symbol: A.mkt.symbol };
+  return { S: A.mkt.spot, horizon: h, lv, all: A.results, ip: A.ip, iv, rv, vix: A.vix, mem: A.memStats, sm, exp, idx, symbol: A.mkt.symbol, flow: A.flow };
 }
 
 function renderBotLabels() {
@@ -518,6 +541,7 @@ function renderBot() {
     ${g.planned ? '' : `<input type="checkbox" ${Bot.brain.signals[g.id] ? 'checked' : ''} />`} ${g.name}${g.planned ? '<em>planned</em>' : ''}</span>`).join('');
   renderConfluence();
   renderIndexGamma();
+  renderFlow();
   renderIv();
   renderIntraday();
   renderLeaderboard(ctx);

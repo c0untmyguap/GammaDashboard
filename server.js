@@ -9,6 +9,7 @@
 //   DATA_DIR           folder for the paper account and Schwab sign-in files (default ./data)
 //   PAPER=off          don't run the paper-trading bot
 //   ARCHIVE=off        don't save daily option chains / bars to DATA_DIR/archive
+//   FLOW=off           don't record 3-minute SPX flow snapshots to DATA_DIR/flow
 //   DATA_PROVIDER      auto (Schwab when connected, else CBOE; default) | schwab | cboe
 //   SCHWAB_APP_KEY, SCHWAB_APP_SECRET, SCHWAB_CALLBACK   Schwab developer app credentials
 import http from 'node:http';
@@ -20,6 +21,7 @@ import { buildMarket } from './public/js/data.js';
 import { computeLevels, groupExps } from './public/js/levels.js';
 import { createSchwab } from './schwab.mjs';
 import { startArchive } from './archive.mjs';
+import { startFlow } from './flow.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 try { if (fs.existsSync(path.join(ROOT, '.env'))) process.loadEnvFile(path.join(ROOT, '.env')); } catch (e) { console.error('Could not read .env:', e.message); }
@@ -198,6 +200,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/schwab/disconnect' && req.method === 'POST') { cache.clear(); return sendJson(res, 200, schwab.disconnect()); }
     if (url.pathname === '/api/archive') return sendJson(res, 200, archive ? archive.status() : { off: true });
+    if (url.pathname === '/api/flow') return sendJson(res, 200, flow.status());
     if (url.pathname === '/api/paper') {
       if (!trader) return sendJson(res, 503, { error: 'Paper trader is starting' });
       return sendJson(res, 200, trader.snapshot());
@@ -226,6 +229,9 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// SPX flow: P/C divergence, AG/NG shifts and power strike, scored on what price did next.
+const flow = startFlow({ dir: DATA_DIR, getChain: getCachedChain, record: process.env.FLOW !== 'off' });
+
 server.listen(PORT, () => {
   console.log(`GammaDesk running at http://localhost:${PORT}${PASSWORD ? ' (password protected)' : ''}`);
   const st = schwab.status();
@@ -245,6 +251,7 @@ if (process.env.PAPER !== 'off') {
         getChain: getCachedChain,
         getCandles: cachedCandles,
         getGamma,
+        getFlow: flow.status,
         dir: DATA_DIR,
       });
       console.log(`Paper trader running (state in ${path.join(DATA_DIR, 'paper-account.json')}). Keep this running during market hours.`);
