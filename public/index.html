@@ -295,6 +295,19 @@
       <div class="table-wrap"><table class="tbl num" id="flowLog"></table></div>
     </section>
 
+    <section class="card">
+      <div class="card-head wrap"><h2>Confluence ranker <span class="hint">average gap between the expected and actual move when signals agree · higher deviation is better · SPX points</span></h2><span class="hint" id="rkHint"></span></div>
+      <div class="rk-bar">
+        <select id="rkSrc" class="sel sm" title="Data set"><option value="history">Price history (11 price signals)</option><option value="live">Live log (all signals)</option></select>
+        <select id="rkWin" class="sel sm" title="Outcome window"><option value="close">To today's close</option><option value="gap">To next open</option><option value="week">5 sessions out</option></select>
+        <select id="rkThesis" class="sel sm" title="Thesis"><option value="bull">Bullish</option><option value="bear">Bearish</option><option value="range">Range / small move</option><option value="move">Big move</option></select>
+        <select id="rkSize" class="sel sm" title="How many signals agree"><option value="0">Singles and combos</option><option value="1">Singles only</option><option value="2">2 signals</option><option value="3">3 signals</option><option value="4">4 signals</option><option value="5">5 signals</option><option value="6">6 signals</option></select>
+        <select id="rkMin" class="sel sm" title="Fewest sessions a row needs"><option value="5">5+ sessions</option><option value="10" selected>10+ sessions</option><option value="20">20+ sessions</option></select>
+      </div>
+      <div class="table-wrap"><table class="tbl num" id="rkTable"></table></div>
+      <p class="hint" id="rkNote"></p>
+    </section>
+
     <section class="grid-2">
       <div class="card">
         <div class="card-head"><h2>IV &amp; pricing</h2><span class="hint">is premium rich or cheap?</span></div>
@@ -413,6 +426,17 @@
         <div class="card-head"><h2>Performance by horizon &amp; strategy</h2></div>
         <div class="table-wrap"><table class="tbl num" id="paperBreakdown"></table></div>
       </div>
+    </section>
+    <section class="card">
+      <div class="card-head wrap"><h2>Daily review <span class="hint">what went right and wrong, and why · written at 4:30 PM ET each trading day</span></h2><select id="rvDay" class="sel sm" title="Session"></select></div>
+      <div id="rvBody" class="read"></div>
+      <div class="table-wrap"><table class="tbl num" id="rvTrades"></table></div>
+      <div class="table-wrap tall"><table class="tbl num" id="rvSignals"></table></div>
+    </section>
+    <section class="card">
+      <div class="card-head"><h2>Patterns across sessions <span class="hint" id="rvHint"></span></h2></div>
+      <div class="table-wrap"><table class="tbl num" id="rvCauses"></table></div>
+      <div class="table-wrap tall"><table class="tbl num" id="rvSigs"></table></div>
     </section>
     <section class="card">
       <div class="card-head"><h2>Open positions</h2></div>

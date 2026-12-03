@@ -12,7 +12,7 @@ import path from 'node:path';
 import { buildMarket, nearestStrike } from './public/js/data.js';
 import { expiryMs, yearsTo } from './public/js/math.js';
 import { computeLevels, groupExps } from './public/js/levels.js';
-import { intradayProfile, realizedVol, vixStats, ivProfile } from './public/js/indicators.js';
+import { intradayProfile, realizedVol, rsi, vixStats, ivProfile } from './public/js/indicators.js';
 import { buildSignals, scoreTemplate, qualifies, entryPlan } from './public/js/confluence.js';
 import * as Bot from './public/js/bot.js';
 import { describeLegs } from './public/js/strategies.js';
@@ -103,7 +103,8 @@ async function context() {
   for (const g of HZ) { const ex = groupExps(mkt, g, []); results[g] = ex.length ? computeLevels(mkt, ex) : null; }
   const ip = i5 ? intradayProfile(i5.candles, i5.gmtoffset) : null;
   const rv5 = d1 ? realizedVol(d1.candles, 5) : null, rv20 = d1 ? realizedVol(d1.candles, 20) : null;
-  const vix = vx ? vixStats(vx.candles) : null;
+  const vix = vx ? vixStats(vx.candles, vx.gmtoffset) : null;
+  const rsiD = d1 ? rsi(d1.candles.map((c) => c.close)) : null;
   // index gamma: SPX (big-money hedging), /ES = SPX + basis, QQQ (tech)
   const [spx, es, qqq] = await Promise.all(['SPX', 'ES', 'QQQ'].map((s) => (ctx.getGamma ? soft(ctx.getGamma(s)) : null)));
   const idx = { spx, es, qqq, map: spx && CFG.symbol === 'SPY' ? mkt.spot / spx.spot : null };
@@ -114,7 +115,7 @@ async function context() {
     const iv = ivProfile(mkt, exp);
     const rv = h === 'daily' ? (ip?.rvIntraday || rv5) : h === 'weekly' ? ((rv5 || 0) + (rv20 || 0)) / 2 || null : rv20;
     const sm = mkt.spot * iv.atm * Math.sqrt(Math.max(yearsTo(exp), 1 / 365));
-    return { S: mkt.spot, horizon: h, lv, all: results, ip, iv, rv, vix, mem: null, sm, exp, idx, symbol: CFG.symbol, flow: ctx.getFlow?.() ?? null };
+    return { S: mkt.spot, horizon: h, lv, all: results, ip, iv, rv, rsiD, vix, mem: null, sm, exp, idx, symbol: CFG.symbol, flow: ctx.getFlow?.() ?? null };
   };
   return { raw, mkt, results, ip, d1, env, idx };
 }
@@ -131,7 +132,7 @@ function pick(c, h) {
     const learned = cell && cell.w ? cell.a / (cell.a + cell.b) : 0.5;
     const conviction = qualifies(sc, CFG.rules);
     const rank = (conviction ? 10 : 0) + learned * (1 + 0.15 * sc.net) + (plan.edge > 0 ? 0.05 : 0) + (Bot.FLY_FAMILY.has(x.t.id) ? CFG.flyPref : 0);
-    return { ...x, sc, plan, learned, conviction, rank, key, exp: e.exp };
+    return { ...x, sc, plan, learned, conviction, rank, key, exp: e.exp, entry: { regime: e.lv.regime, flip: e.lv.flip, cw: e.lv.levels.CW?.price, pw: e.lv.levels.PW?.price, iv: e.iv.atm, rv: e.rv, sm: e.sm, vix: e.vix?.value } };
   }).sort((a, b) => b.rank - a.rank);
   const conviction = ranked.filter((x) => x.conviction);
   return conviction.length ? { list: conviction } : { none: true, best: ranked[0] };
@@ -191,6 +192,7 @@ function openTrades(c, date, hm) {
       openedAt: Date.now(), openSpot: c.mkt.spot, chainTs: c.raw.timestamp, exp: choice.exp, expMs: Math.min(...legs.filter((l) => l.type !== 'S').map((l) => expiryMs(l.exp))),
       costLot, riskLot, maxProfitLot: choice.st.maxProfit, unlimitedUp: choice.st.unlimitedUp, entryFees: fees, ctxKey: choice.key,
       conf: choice.sc.conf.map((s) => s.name), conflicts: choice.sc.conflict.map((s) => s.name), learned: choice.learned,
+      entry: choice.entry, bestPl: -fees, worstPl: -fees, // conditions at entry and the P/L range since, for the daily review
       targetLot: Bot.targetProfit({ t: choice.t, cost: costLot, st: choice.st }), unrealized: -fees,
     };
     state.positions.push(pos);
@@ -199,12 +201,12 @@ function openTrades(c, date, hm) {
   }
 }
 
-function closePos(p, valueExit, reason, extraFees) {
+function closePos(p, valueExit, reason, extraFees, settlePx) {
   const exitFees = extraFees ?? p.lots * contractsPerLot(p.legs) * CFG.feePerContract;
   const pl = p.lots * (valueExit - p.costLot) - p.entryFees - exitFees;
   state.realized += pl;
   state.positions = state.positions.filter((x) => x !== p);
-  const rec = { ...p, closedAt: Date.now(), valueExit, reason, pl, ror: pl / (p.riskLot * p.lots) };
+  const rec = { ...p, closedAt: Date.now(), valueExit, reason, pl, exitFees, settlePx, ror: pl / (p.riskLot * p.lots) };
   delete rec.unrealized;
   state.closed.unshift(rec);
   // real outcome feeds the bot's memory (per lot, higher weight than simulations)
@@ -221,6 +223,8 @@ function manage(c, canExit = true) {
     const feesLot = contractsPerLot(p.legs) * CFG.feePerContract * 2;
     p.markLot = val;
     p.unrealized = p.lots * plLot - p.entryFees - p.lots * contractsPerLot(p.legs) * CFG.feePerContract;
+    p.bestPl = Math.max(p.bestPl ?? p.unrealized, p.unrealized);
+    p.worstPl = Math.min(p.worstPl ?? p.unrealized, p.unrealized);
     p.markedAt = Date.now();
     p.markSpot = c.mkt.spot;
     const probe = { t: { id: p.strat }, cost: p.costLot, st: { maxProfit: p.maxProfitLot, unlimitedUp: p.unlimitedUp }, risk: p.riskLot };
@@ -242,7 +246,7 @@ async function settle(c, date) {
       if (l.type !== 'S' && expiryMs(l.exp) <= p.expMs) val += sgn(l) * l.qty * 100 * (l.type === 'C' ? Math.max(px - l.k, 0) : Math.max(l.k - px, 0));
       else { val += sgn(l) * l.qty * mult(l) * legMid(c.mkt, l) - (l.type === 'S' ? 0 : CFG.slipPerLeg * 100 * l.qty); closingContracts += l.type === 'S' ? 0 : l.qty; }
     }
-    closePos(p, val, `expiration @ ${px.toFixed(2)}`, p.lots * closingContracts * CFG.feePerContract);
+    closePos(p, val, `expiration @ ${px.toFixed(2)}`, p.lots * closingContracts * CFG.feePerContract, px);
   }
 }
 
@@ -289,5 +293,5 @@ export function start({ getChain, getCandles, getGamma, getFlow, dir }) {
   save();
   setInterval(() => tick(), 60e3);
   tick();
-  return { snapshot, tick };
+  return { snapshot, tick, context };
 }

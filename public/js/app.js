@@ -3,7 +3,7 @@
 import { loadMarket, loadCandles } from './data.js';
 import { computeLevels, groupExps, LEVEL_DEFS, GROUP_DEFS } from './levels.js';
 import { fmt, fmtExp, dte, yearsTo } from './math.js';
-import { vwapSeries, intradayProfile, realizedVol, vixStats, ivProfile } from './indicators.js';
+import { vwapSeries, intradayProfile, realizedVol, rsi, vixStats, ivProfile } from './indicators.js';
 import { buildSignals, scoreTemplate, horizonLean, entryPlan, qualifies } from './confluence.js';
 import { flowSignals } from './flow.js';
 import * as Memory from './memory.js';
@@ -20,7 +20,7 @@ const defaults = {
   groupsOn: { daily: true, weekly: true, monthly: false, custom: true },
   levelsOn: { P1: true, N1: true, CW: true, PW: true, FLIP: true },
   gexGroup: 'custom', gexMode: 'net', strikeWin: 25,
-  ind: { vwap: true, bands: false, avwap: true },
+  ind: { vwap: true, avwap: true },
 };
 const P = (() => { try { return { ...defaults, ...JSON.parse(localStorage.getItem(PREFS_KEY)) }; } catch { return { ...defaults }; } })();
 const savePrefs = () => { try { localStorage.setItem(PREFS_KEY, JSON.stringify(P)); } catch { /* ignore */ } };
@@ -48,8 +48,9 @@ async function loadAll(showBanner = true) {
     A.candles = candles;
     A.intraday = intraday; A.daily = daily; A.vixDaily = vixDaily;
     A.ip = intraday ? intradayProfile(intraday.candles, intraday.gmtoffset) : null;
-    A.vix = vixDaily ? vixStats(vixDaily.candles) : null;
+    A.vix = vixDaily ? vixStats(vixDaily.candles, vixDaily.gmtoffset) : null;
     A.rv5 = daily ? realizedVol(daily.candles, 5) : null;
+    A.rsiD = daily ? rsi(daily.candles.map((c) => c.close)) : null;
     A.rv20 = daily ? realizedVol(daily.candles, 20) : null;
     // keep the user's custom selection when it is still valid
     const keep = P.customExps ? P.customExps.filter((e) => mkt.byExp.has(e)) : [];
@@ -61,6 +62,7 @@ async function loadAll(showBanner = true) {
     Memory.snapshot(mkt, A.results);
     A.memStats = daily ? Memory.levelStats(mkt.symbol, daily.candles, daily.gmtoffset) : null;
     await Promise.all([loadIndexGamma(), loadSource(), loadFlow()]);
+    loadRank();
     if (stale()) return;
     if (P.groupsOn.spx === undefined) P.groupsOn.spx = true;
     renderToggles();
@@ -253,7 +255,7 @@ function renderToggles() {
   if (A.mkt?.symbol === 'SPY') $('groupToggles').innerHTML += `<span class="tog ${P.groupsOn.spx ? 'on' : ''}" data-group="spx" data-tip="SPX gamma levels translated to SPY prices (follows the GEX panel's expiration set; weekly when 'Selected')"><i style="border-top-style:dotted;border-top-width:3px"></i>SPX</span>`;
   $('levelToggles').innerHTML = LEVEL_DEFS.map((d) => `<span class="tog ${P.levelsOn[d.id] ? 'on' : ''}" data-level="${d.id}" data-tip="${d.desc}"><span class="dot" style="background:${d.color}"></span>${d.label}</span>`).join('')
     + '<span class="tog" data-level="__all">All</span><span class="tog" data-level="__none">None</span>';
-  const IND = [['vwap', 'VWAP', '#fbbf24', 'Session VWAP (resets each day)'], ['bands', 'VWAP ±1σ', '#fbbf24', 'Volume-weighted standard deviation bands around session VWAP'], ['avwap', '2D AVWAP', '#c084fc', 'VWAP anchored at the open of the previous session']];
+  const IND = [['vwap', 'VWAP', '#fbbf24', 'Session VWAP (resets each day)'], ['avwap', '2D AVWAP', '#c084fc', 'VWAP anchored at the open of the previous session']];
   $('indToggles').innerHTML = '<span class="hint">Indicators</span>' + IND.map(([id, name, col, tip]) => `<span class="tog ${P.ind[id] ? 'on' : ''}" data-ind="${id}" data-tip="${tip}"><span class="dot" style="background:${col}"></span>${name}</span>`).join('');
   $('gexGroup').innerHTML = GROUP_DEFS.map((g) => `<option value="${g.id}">${g.label} levels</option>`).join('');
   $('gexGroup').value = P.gexGroup;
@@ -294,19 +296,15 @@ function renderPriceChart(reset) {
 function drawIndicators(off) {
   if (!A.ind.vwap) {
     const mk = (color, style, title) => A.price.addLineSeries({ color, lineWidth: style ? 1 : 2, lineStyle: style, priceLineVisible: false, lastValueVisible: !!title, title, crosshairMarkerVisible: false });
-    A.ind = { vwap: mk('#fbbf24', 0, 'VWAP'), up: mk('rgba(251,191,36,0.55)', 2, ''), dn: mk('rgba(251,191,36,0.55)', 2, ''), avwap: mk('#c084fc', 0, '2D AVWAP') };
+    A.ind = { vwap: mk('#fbbf24', 0, 'VWAP'), avwap: mk('#c084fc', 0, '2D AVWAP') };
   }
   const cs = A.candles.candles || [];
   const intradayTf = P.tf !== '1d' && cs.length;
   const v = intradayTf ? vwapSeries(cs, off) : { vwap: [], avwap: [] };
   const t = (x) => x.time + off;
   A.ind.vwap.setData(v.vwap.map((x) => ({ time: t(x), value: x.vwap })));
-  A.ind.up.setData(v.vwap.map((x) => ({ time: t(x), value: x.vwap + x.sd })));
-  A.ind.dn.setData(v.vwap.map((x) => ({ time: t(x), value: x.vwap - x.sd })));
   A.ind.avwap.setData(v.avwap.map((x) => ({ time: t(x), value: x.vwap })));
   A.ind.vwap.applyOptions({ visible: P.ind.vwap });
-  A.ind.up.applyOptions({ visible: P.ind.bands });
-  A.ind.dn.applyOptions({ visible: P.ind.bands });
   A.ind.avwap.applyOptions({ visible: P.ind.avwap });
 }
 
@@ -493,6 +491,28 @@ function renderFlow() {
   $('flowHint').textContent = `${F.sessions} sessions, ${F.snapshots} snapshots · ${F.msg}`;
 }
 
+// Confluence ranker: expected vs actual move for single signals and combos (server-computed).
+let rkSeq = 0;
+async function loadRank() {
+  const id = ++rkSeq;
+  $('rkHint').textContent = 'ranking…';
+  const r = await fetch(`/api/rank?src=${$('rkSrc').value}&win=${$('rkWin').value}&min=${$('rkMin').value}`).then((x) => (x.ok ? x.json() : null)).catch(() => null);
+  if (id === rkSeq) { A.rank = r; renderRank(); }
+}
+
+function renderRank() {
+  const R = A.rank;
+  if (!R) { $('rkTable').innerHTML = '<tbody><tr><td class="hint">Ranker unavailable. Restart the server to turn it on.</td></tr></tbody>'; $('rkHint').textContent = ''; $('rkNote').textContent = ''; return; }
+  const T = R.theses[$('rkThesis').value], size = +$('rkSize').value;
+  const rows = T.list.filter((x) => !size || x.ids.length === size).slice(0, 25);
+  const p = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}`;
+  const TAG = { holds: ['Holds up', 'pos'], weak: ['Unproven', ''], worse: ['No edge', 'neg'], few: ['Too few sessions', 'hint'] };
+  const row = (n, name, x, status, cls) => `<tr><td>${n}</td><td class="left">${name}</td><td>${x.n}</td><td>${x.exp.toFixed(1)}</td><td>${p(x.act)}</td><td class="${x.dev >= (T.base?.dev ?? 0) ? 'pos' : 'neg'}">${p(x.pts)}</td><td>${fmt.pct(x.hit, 0)}</td><td class="${cls}">${status}</td></tr>`;
+  $('rkTable').innerHTML = T.base ? `<thead><tr><th>#</th><th class="left">Signals agreeing</th><th>Sessions</th><th>Expected</th><th>Actual</th><th>Avg deviation</th><th>Right</th><th>Status</th></tr></thead><tbody>${row('', '<b>Any time (bar to beat)</b>', T.base, '', '')}${rows.map((x, i) => row(i + 1, x.names.join(' + '), x, ...TAG[x.status])).join('')}${rows.length ? '' : '<tr><td colspan="8" class="hint">No combination has enough sessions yet.</td></tr>'}</tbody>` : `<tbody><tr><td class="hint">No finished results yet. ${R.live.msg}</td></tr></tbody>`;
+  $('rkHint').textContent = `${R.sessions} sessions${R.from ? ` (${R.from} to ${R.to})` : ''} · live log: ${R.live.sessions} sessions`;
+  $('rkNote').textContent = T.base ? `${R.tested} combinations tested across the four theses, so some look good by luck. "Holds up" needs ${R.proofN}+ independent sessions, a gap over "any time" too large for luck given how many were tested (t of ${R.needT.toFixed(1)}+), and an edge in both the earlier and later half. Expected = the average move size implied volatility priced in (half of that for range, one and a half times for big move). The ranking is for review and does not change the bot's trades.` : '';
+}
+
 // Everything the confluence engine needs for one horizon.
 function botEnv(h) {
   const lv = A.results[h];
@@ -503,7 +523,7 @@ function botEnv(h) {
   const rv = h === 'daily' ? (A.ip?.rvIntraday || A.rv5) : h === 'weekly' ? avg(A.rv5, A.rv20) : A.rv20;
   const sm = A.mkt.spot * iv.atm * Math.sqrt(Math.max(yearsTo(exp), 1 / 365));
   const idx = { ...(A.idx || {}), map: A.idx?.spx && A.mkt.symbol === 'SPY' ? A.mkt.spot / A.idx.spx.spot : null };
-  return { S: A.mkt.spot, horizon: h, lv, all: A.results, ip: A.ip, iv, rv, vix: A.vix, mem: A.memStats, sm, exp, idx, symbol: A.mkt.symbol, flow: A.flow };
+  return { S: A.mkt.spot, horizon: h, lv, all: A.results, ip: A.ip, iv, rv, rsiD: A.rsiD, vix: A.vix, mem: A.memStats, sm, exp, idx, symbol: A.mkt.symbol, flow: A.flow };
 }
 
 function renderBotLabels() {
@@ -552,6 +572,10 @@ function renderBot() {
 const CHIP = { bull: '▲ Bull', bear: '▼ Bear', range: '◆ Range', move: '⚡ Move', short: 'Sell prem', long: 'Buy prem' };
 const attr = (s) => String(s).replace(/"/g, '&quot;');
 function voteChips(s) {
+  if (s.watch) {
+    const c = [...Object.entries(s.raw), ...Object.entries(s.vol)].filter(([, v]) => v >= 0.5).map(([k]) => CHIP[k]).join(' ');
+    return `<span class="chipv na">watching: ${c || 'neutral'}</span>`;
+  }
   if (s.na) return '<span class="chipv na">n/a</span>';
   const chips = [...Object.entries(s.dir), ...Object.entries(s.vol)].filter(([, v]) => v >= 0.5).map(([k]) => `<span class="chipv ${k}">${CHIP[k]}</span>`);
   return chips.join('') || '<span class="chipv">neutral</span>';
@@ -619,7 +643,7 @@ function renderIntraday() {
   const d = (v) => `<span class="${s >= v ? 'pos' : 'neg'}">spot ${fmt.signed((s / v - 1) * 100, 2)}%</span>`;
   const items = [
     ['Session VWAP', ip.vwap.toFixed(2), d(ip.vwap)],
-    ['VWAP ±1σ', `${ip.vwapDn.toFixed(2)} – ${ip.vwapUp.toFixed(2)}`, ''],
+    ['RSI (14, 15m)', ip.rsi15 == null ? '—' : ip.rsi15.toFixed(0), ip.rsi15 >= 70 ? 'overbought' : ip.rsi15 <= 30 ? 'oversold' : 'neutral'],
     ['2-day AVWAP', ip.avwap2.toFixed(2), d(ip.avwap2)],
     ['Session H / L', ip.today ? `${ip.today.high.toFixed(2)} / ${ip.today.low.toFixed(2)}` : '—', ''],
     ['Prior H / L', ip.prev ? `${ip.prev.high.toFixed(2)} / ${ip.prev.low.toFixed(2)}` : '—', ''],
@@ -1015,6 +1039,32 @@ function renderPaper() {
     <p>Fills at chain mid ± $${cfg.slipPerLeg.toFixed(2)}/leg, $${cfg.feePerContract} per contract per side. Prices are 15-minute delayed, so real fills and stops would differ.</p>`;
 }
 
+// ---------------- daily review ----------------
+async function loadReviews() {
+  A.reviews = await fetch('/api/reviews').then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  const R = A.reviews?.reviews || [], cur = $('rvDay').value;
+  $('rvDay').innerHTML = R.map((r) => `<option value="${r.date}">${r.date} · ${r.market.type}${r.data.checks ? '' : ' · server off'}${r.trades.length ? ` · ${r.trades.length} closed` : ''}</option>`).join('');
+  if (R.some((r) => r.date === cur)) $('rvDay').value = cur;
+  renderReview();
+}
+
+function renderReview() {
+  const R = A.reviews, r = R?.reviews.find((x) => x.date === $('rvDay').value), num = (v) => `<td class="${v >= 0 ? 'pos' : 'neg'}">${fmt.usd(v)}</td>`;
+  for (const id of ['rvTrades', 'rvSignals', 'rvCauses', 'rvSigs']) $(id).innerHTML = '';
+  if (!r) { $('rvBody').innerHTML = `<p class="hint">${R ? R.msg : 'Daily review unavailable. Restart the server to turn it on.'}</p>`; $('rvHint').textContent = ''; return; }
+  const m = r.market, list = (t, a, cls) => `<p><b class="${cls}">${t}</b>${a.length ? `</p><ul>${a.map((x) => `<li>${x}</li>`).join('')}</ul>` : ': nothing to report.</p>'}`;
+  $('rvBody').innerHTML = `<p><b>${m.type} day.</b> SPY ${m.close.toFixed(2)}, ${fmt.signed(m.move)} (${fmt.signed(m.sigma, 1)}σ) · range ${m.rangeSigma.toFixed(1)}σ · gap ${fmt.signed(m.gapSigma, 1)}σ${m.vix ? ` · VIX ${m.vixPrev.toFixed(1)} → ${m.vix.toFixed(1)}` : ''}.
+    Account <b class="${r.account.pl >= 0 ? 'pos' : 'neg'}">${fmt.usd(r.account.pl)}</b> to ${fmt.usd(r.account.end)}.</p>
+    ${list('What went right', r.right, 'pos')}${list('What went wrong', r.wrong, 'neg')}${r.notTraded.length ? list('Not traded', r.notTraded, '') : ''}
+    <p class="hint">Logged: ${r.data.checks} account checks, ${r.data.signalSlots} of 12 signal snapshots, ${r.data.flow} SPX flow snapshots.${r.late ? ' Written later from saved data.' : ''}</p>`;
+  if (r.trades.length) $('rvTrades').innerHTML = `<thead><tr><th>Trade</th><th>P/L</th><th>Price</th><th>Time</th><th>Vol / quotes</th><th>Costs</th><th>Root cause</th><th>Detail</th></tr></thead><tbody>${r.trades.map((t) => `<tr><td class="left">${t.name}</td>${num(t.pl)}${['price', 'time', 'vol', 'costs'].map((k) => num(t.parts[k])).join('')}<td class="left"><b>${t.cause}</b></td><td class="left hint" style="white-space:normal;min-width:260px">${t.notes.join(' ')}</td></tr>`).join('')}</tbody>`;
+  if (r.signals.length) $('rvSignals').innerHTML = `<thead><tr><th>Signal that day</th><th>Call</th><th>Snapshots</th><th>Right</th><th>Avg move to close (SPX pts)</th></tr></thead><tbody>${r.signals.map((s) => `<tr><td class="left">${s.name}</td><td>${CHIP[s.thesis]}</td><td>${s.n}</td><td class="${s.right / s.n >= 0.5 ? 'pos' : 'neg'}">${s.right} (${fmt.pct(s.right / s.n, 0)})</td><td>${fmt.signed(s.pts, 1)}</td></tr>`).join('')}</tbody>`;
+  const p = R.patterns;
+  $('rvHint').textContent = `${p.sessions} sessions, ${p.trades} closed trades, server off for ${p.offSessions}${p.trades < 20 ? ' · too few trades to draw conclusions yet' : ''}`;
+  if (p.causes.length) $('rvCauses').innerHTML = `<thead><tr><th>Root cause</th><th>Trades</th><th>P/L</th></tr></thead><tbody>${p.causes.map((c) => `<tr><td class="left">${c.cause}</td><td>${c.n}</td>${num(c.pl)}</tr>`).join('')}</tbody>`;
+  if (p.signals.length) $('rvSigs').innerHTML = `<thead><tr><th>Signal at entry</th><th>Trades</th><th>Backed a winner or warned of a loser</th></tr></thead><tbody>${p.signals.map((s) => `<tr><td class="left">${s.name}</td><td>${s.n}</td><td>${s.good} (${fmt.pct(s.good / s.n, 0)})</td></tr>`).join('')}</tbody>`;
+}
+
 // ---------------- events ----------------
 function wire() {
   document.querySelectorAll('.tab').forEach((t) => (t.onclick = () => {
@@ -1023,7 +1073,7 @@ function wire() {
     if (t.dataset.tab === 'bot') renderBot();
     if (t.dataset.tab === 'backtest') { renderForward(); renderBt(); loadArchiveStatus(); }
     clearInterval(PA.timer);
-    if (t.dataset.tab === 'paper') { loadPaper(); PA.timer = setInterval(loadPaper, 60_000); }
+    if (t.dataset.tab === 'paper') { loadPaper(); loadReviews(); PA.timer = setInterval(loadPaper, 60_000); }
     window.dispatchEvent(new Event('resize'));
   }));
   $('dataBtn').onclick = async () => { await loadSource(); renderDataDialog(); $('dataDialog').showModal(); };
@@ -1113,6 +1163,9 @@ function wire() {
   // bot
   ['botEpisodes', 'rvPos', 'rvNeg', 'pinStr', 'regRel'].forEach((id) => ($(id).oninput = renderBotLabels));
   $('botHorizon').onchange = renderBot;
+  $('rvDay').onchange = renderReview;
+  for (const id of ['rkSrc', 'rkWin', 'rkMin']) $(id).onchange = loadRank;
+  for (const id of ['rkThesis', 'rkSize']) $(id).onchange = renderRank;
   $('botRank').onchange = () => { renderBot(); if (lastTrades.length) $('genBtn').click(); };
   $('signals').onchange = (e) => {
     const s = e.target.closest('[data-signal]');

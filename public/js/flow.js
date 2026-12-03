@@ -146,7 +146,7 @@ export function flowSignals(flow, now = clock()) {
   if (!flow?.live || !flow.last || now - flow.last.t > 10 * 6e4) { for (const s of out) { s.na = true; s.detail = 'No live SPX flow (needs Schwab data during market hours).'; } return out; }
   const track = (k) => { const s = flow.stats[k]; return `${s.hits}/${s.n} right${s.earned ? '' : `; watching only until ${s.need}+ results at ${Math.round(s.needRate * 100)}%+`}`; };
   const fresh = (kind) => flow.events.filter((e) => e.kind === kind && now - e.t <= FLOW.freshMin * 6e4).pop();
-  const vote = (s, key, dir, detail) => { s.detail = `${detail} (${track(key)})`; if (flow.stats[key].earned) s.dir = dir; else s.na = true; };
+  const vote = (s, key, dir, detail) => { s.detail = `${detail} (${track(key)})`; s.raw = dir; if (flow.stats[key].earned) s.dir = dir; else s.na = true; };
   const side = (d, v) => (d > 0 ? { bull: v, bear: -v } : { bear: v, bull: -v });
   const d = fresh('div');
   if (d && d.score >= FLOW.minScore) vote(div, 'div', side(d.dir, d.score >= 70 ? 1 : 0.75), `${d.dir > 0 ? 'Bullish' : 'Bearish'} divergence at ${d.swing.toFixed(0)}, conviction ${d.score} ${d.label}`);

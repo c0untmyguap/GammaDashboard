@@ -1,4 +1,4 @@
-// Price-action and volatility indicators: session VWAP (+bands), 2-day anchored VWAP,
+// Price-action and volatility indicators: session VWAP, opening range, RSI, 2-day anchored VWAP,
 // realized volatility, intraday behavior profile, and implied-volatility analytics.
 import { yearsTo, dte } from './math.js';
 
@@ -52,6 +52,24 @@ export function realizedVol(daily, n = 20) {
   return stdev(logRets(closes)) * Math.sqrt(252);
 }
 
+// Wilder RSI of the latest close.
+export function rsi(closes, n = 14) {
+  if (!closes || closes.length < n * 2) return null;
+  let up = 0, dn = 0;
+  for (let i = 1; i < closes.length; i++) {
+    const d = closes[i] - closes[i - 1], k = Math.min(i, n); // plain average for the first n changes, then Wilder smoothing
+    up += (Math.max(d, 0) - up) / k; dn += (Math.max(-d, 0) - dn) / k;
+  }
+  return up + dn ? (100 * up) / (up + dn) : 50;
+}
+
+// Closes of 15-minute blocks, so 5-minute (live) and 15-minute (replay) bars give the same readings.
+const closes15 = (cs) => {
+  const out = new Map();
+  for (const c of cs) out.set(Math.floor(c.time / 900), c.close);
+  return [...out.values()];
+};
+
 // Intraday profile from 5m candles: VWAP / 2D AVWAP now, intraday RV, mean-reversion stats.
 export function intradayProfile(candles, off = 0) {
   if (!candles || candles.length < 20) return null;
@@ -86,10 +104,16 @@ export function intradayProfile(candles, off = 0) {
   const av = vwapRun(candles, anchor.start, candles.length - 1);
   const prevS = ss.length >= 2 ? ss[ss.length - 2] : null;
   const hiLo = (s) => s && { high: Math.max(...candles.slice(s.start, s.end + 1).map((c) => c.high)), low: Math.min(...candles.slice(s.start, s.end + 1).map((c) => c.low)) };
+  // opening range = first 30 minutes; after = 15-minute closes since then
+  const day = candles.slice(last.start, last.end + 1), orEnd = day[0].time + 1800, or = day.filter((c) => c.time < orEnd);
+  const after = closes15(day.filter((c) => c.time >= orEnd));
   return {
+    open: day[0].open, prevClose: prevS ? candles[prevS.end].close : null,
+    or: after.length ? { high: Math.max(...or.map((c) => c.high)), low: Math.min(...or.map((c) => c.low)), after: after.slice(-2) } : null,
+    rsi15: rsi(closes15(candles)),
     sessionDate: last.date,
     close: candles[candles.length - 1].close,
-    vwap: cur.vwap, vwapUp: cur.vwap + cur.sd, vwapDn: cur.vwap - cur.sd, vwapSd: cur.sd,
+    vwap: cur.vwap, vwapSd: cur.sd,
     avwap2: av[av.length - 1].vwap,
     today: hiLo(last), prev: hiLo(prevS),
     rvIntraday: stdev(rets) * Math.sqrt(barsPerDay * 252),
@@ -101,12 +125,13 @@ export function intradayProfile(candles, off = 0) {
 }
 
 // Percentile rank of the latest close within the series (e.g. VIX over 1 year).
-export function vixStats(daily) {
+// chg = today's change vs the prior close, only meaningful when day is today's session.
+export function vixStats(daily, off = 0) {
   if (!daily || daily.length < 30) return null;
   const closes = daily.map((c) => c.close);
   const cur = closes[closes.length - 1];
   const lo = Math.min(...closes), hi = Math.max(...closes);
-  return { value: cur, rank: (cur - lo) / (hi - lo || 1), pct: closes.filter((c) => c < cur).length / closes.length, lo, hi };
+  return { value: cur, rank: (cur - lo) / (hi - lo || 1), chg: cur / closes[closes.length - 2] - 1, day: dayKey(daily[daily.length - 1].time, off), pct: closes.filter((c) => c < cur).length / closes.length, lo, hi };
 }
 
 // Implied-vol picture for one expiration: ATM IV, 1-sigma put/call skew, and term structure.

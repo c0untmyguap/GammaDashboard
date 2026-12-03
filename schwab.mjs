@@ -118,6 +118,26 @@ export function createSchwab({ dir, appKey, appSecret, callback = 'https://127.0
     }
   }
 
+  // Regular-session bars, oldest first, in the app's candle format (15-minute bars go back about 9 months). On early-close
+  // days Schwab pads the afternoon with after-hours prints, so a nearly empty afternoon is cut at 13:00.
+  async function bars(sym, { minutes = 15, days = 270 } = {}) {
+    const d = await get('/marketdata/v1/pricehistory', { symbol: INDEX[sym] || sym, periodType: 'day', frequencyType: 'minute', frequency: minutes, startDate: Date.now() - days * 864e5, endDate: Date.now(), needExtendedHoursData: 'false' });
+    const by = new Map();
+    for (const c of d.candles || []) {
+      const p = etParts(c.datetime), hm = (+p.hour % 24) * 60 + +p.minute, k = `${p.year}-${p.month}-${p.day}`;
+      if (hm < 570 || hm >= 960) continue;
+      if (!by.has(k)) by.set(k, []);
+      by.get(k).push({ hm, time: c.datetime / 1000, open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume });
+    }
+    const vol = (l, f) => l.filter(f).reduce((a, c) => a + c.volume, 0);
+    const candles = [...by.values()].flatMap((l) => {
+      const am = vol(l, (c) => c.hm < 690), pm = vol(l, (c) => c.hm >= 840), early = am > 0 && l.at(-1).hm >= 930 && pm < 0.15 * am;
+      return l.filter((c) => !early || c.hm < 780).map(({ hm, ...c }) => c);
+    });
+    if (!candles.length) throw new Error(`No Schwab bars for ${sym}`);
+    return { symbol: sym, tf: `${minutes}m`, gmtoffset: -18000, candles };
+  }
+
   function status() {
     const exp = refreshExpiresAt();
     return {
@@ -130,7 +150,7 @@ export function createSchwab({ dir, appKey, appSecret, callback = 'https://127.0
 
   const authUrl = () => `${API}/v1/oauth/authorize?response_type=code&client_id=${encodeURIComponent(appKey || '')}&redirect_uri=${encodeURIComponent(callback)}`;
 
-  return { configured, connected, connect, disconnect, chain, status, authUrl };
+  return { configured, connected, connect, disconnect, chain, bars, status, authUrl };
 }
 
 // Schwab chain JSON -> { symbol, timestamp, quote, expirations, contracts, source, delayed }

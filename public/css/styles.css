@@ -247,3 +247,4 @@ input[type=number], .legs input { background: var(--panel-2); color: var(--text)
 .data-form code { font: 12px var(--mono); background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
 .data-form .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; }
 .data-form .kv b { font-family: var(--mono); }
+.rk-bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }

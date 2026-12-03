@@ -10,6 +10,11 @@ import { yearsTo, clock } from './math.js';
 import { LEVEL_DEFS } from './levels.js';
 import { flowSignals } from './flow.js';
 
+// Watch-only signals: shown, logged and ranked, but they never count for or against a trade. To let the bot use one,
+// delete its id here once the confluence ranker shows it holds up. avwap and vtrend are here because they overlap
+// session VWAP: the three used to count as three confluences for what is mostly one reading.
+export const WATCH = new Set(['avwap', 'vtrend', 'orb', 'pday', 'gap', 'vixday', 'rsi', 'gagree', 'dgex']);
+
 const H = { daily: 'Intraday', weekly: 'Weekly', monthly: 'Monthly' };
 const lbl = (id) => LEVEL_DEFS.find((d) => d.id === id)?.label || id;
 const pct = (v, d = 2) => `${(v * 100).toFixed(d)}%`;
@@ -136,8 +141,8 @@ export function buildSignals(env) {
   else {
     const z = (S - ip.vwap) / (ip.vwapSd || 1);
     if (Math.abs(z) < 0.15) { s.dir = { range: 0.5 }; s.detail = `At VWAP ${$p(ip.vwap)}: balanced.`; }
-    else if (z > 0) { s.dir = { bull: 1, bear: -1, ...(z > 1 ? { range: 0.5 } : {}) }; s.detail = `Above VWAP ${$p(ip.vwap)}${z > 1 ? ' and beyond +1σ band (stretched)' : ''}: buyers in control.`; }
-    else { s.dir = { bear: 1, bull: -1, ...(z < -1 ? { range: 0.5 } : {}) }; s.detail = `Below VWAP ${$p(ip.vwap)}${z < -1 ? ' and beyond −1σ band (stretched)' : ''}: sellers in control.`; }
+    else if (z > 0) { s.dir = { bull: 1, bear: -1 }; s.detail = `Above VWAP ${$p(ip.vwap)}: buyers in control.`; }
+    else { s.dir = { bear: 1, bull: -1 }; s.detail = `Below VWAP ${$p(ip.vwap)}: sellers in control.`; }
   }
   out.push(s);
 
@@ -222,10 +227,84 @@ export function buildSignals(env) {
   }
   out.push(s);
 
+  out.push(...priceSignals(env), ...gammaWatch(env));
+  for (const x of out) if (WATCH.has(x.id) && !x.na) { x.raw = x.dir; x.dir = {}; x.na = true; x.watch = true; x.detail += ' Watching only: not counted.'; }
+
   // SPX intraday flow (P/C divergence, AG/NG shifts, power strike); each is n/a until its own results earn a vote
   out.push(...flowSignals(env.flow));
 
   return out.filter((x) => x.horizons.includes(horizon));
+}
+
+// Price-structure signals: opening range, prior day's levels, overnight gap, VIX direction today, RSI.
+function priceSignals(env) {
+  const { S, horizon, ip, iv, vix } = env, D = ['daily'], DW = ['daily', 'weekly'], out = [];
+  const side = (d, v) => (d > 0 ? { bull: v, bear: -v } : { bear: v, bull: -v });
+  const add = (id, name, hs, ready, why, fn) => { const s = sig(id, name, hs); if (ready) fn(s); else { s.na = true; s.detail = why; } out.push(s); };
+
+  add('orb', 'Opening range (30 min)', D, ip?.or, 'Opening range not finished yet.', (s) => {
+    const { high, low, after } = ip.or, up = after.length > 1 && after.every((c) => c > high) && S > high, dn = after.length > 1 && after.every((c) => c < low) && S < low;
+    if (up || dn) { s.dir = side(up ? 1 : -1, 0.75); s.detail = `Broke ${up ? 'above' : 'below'} the opening range ${$p(low)}–${$p(high)} and held for two 15-minute closes.`; }
+    else if (S >= low && S <= high) { s.dir = { range: 0.5 }; s.detail = `Inside the opening range ${$p(low)}–${$p(high)}.`; }
+    else s.detail = `Outside the opening range ${$p(low)}–${$p(high)}, not held yet.`;
+  });
+
+  add('pday', 'Prior day high / low / close', DW, ip?.prev && ip.today && ip.prevClose, 'Prior session unavailable.', (s) => {
+    const { high, low } = ip.prev, upTest = ip.today.high >= high, dnTest = ip.today.low <= low;
+    if (S > high) { s.dir = side(1, 1); s.detail = `Above yesterday's high ${$p(high)}.`; }
+    else if (S < low) { s.dir = side(-1, 1); s.detail = `Below yesterday's low ${$p(low)}.`; }
+    else if (upTest !== dnTest) { s.dir = side(upTest ? -1 : 1, 0.75); s.detail = upTest ? `Tested yesterday's high ${$p(high)} and fell back inside.` : `Tested yesterday's low ${$p(low)} and recovered.`; }
+    else { s.dir = side(S >= ip.prevClose ? 1 : -1, 0.5); s.detail = `Inside yesterday's range, ${S >= ip.prevClose ? 'above' : 'below'} the close ${$p(ip.prevClose)}.`; }
+  });
+
+  add('gap', 'Overnight gap', D, ip?.prevClose && ip.today && iv, "Needs today's open and the prior close.", (s) => {
+    const g = ip.open - ip.prevClose, sd = ip.prevClose * iv.atm * Math.sqrt(0.35 / 252), d = Math.sign(g); // about 35% of a day's variance is overnight
+    const size = `${d >= 0 ? '+' : '−'}$${Math.abs(g).toFixed(2)} (${(Math.abs(g) / sd).toFixed(1)}× the expected overnight move)`;
+    if (Math.abs(g) < 0.5 * sd) { s.dir = { range: 0.5 }; s.detail = `Small gap ${size}.`; }
+    else if (d > 0 ? ip.today.low <= ip.prevClose : ip.today.high >= ip.prevClose) { s.dir = side(-d, 0.5); s.detail = `Gap ${size} has filled: the opening move failed.`; }
+    else if (d * (S - ip.open) > 0) { s.dir = side(d, 0.75); s.detail = `Gap ${size} unfilled and extending.`; }
+    else { s.dir = side(-d, 0.5); s.detail = `Gap ${size} unfilled but fading toward ${$p(ip.prevClose)}.`; }
+  });
+
+  add('vixday', 'VIX direction today', D, ip?.prevClose && vix?.chg != null && vix.day === ip.sessionDate, 'No VIX reading for today yet.', (s) => {
+    const v = vix.chg, up = S >= ip.prevClose, txt = `VIX ${v >= 0 ? '+' : ''}${pct(v, 1)} with price ${up ? 'up' : 'down'} on the day`;
+    if (Math.abs(v) < 0.02) s.detail = `${txt}: no message.`;
+    else if (v < 0) { s.dir = side(1, up ? 0.75 : 0.5); s.detail = `${txt}: ${up ? 'confirms the rise' : 'fear fading despite the drop'}.`; }
+    else { s.dir = side(-1, up ? 0.5 : 0.75); s.detail = `${txt}: ${up ? 'hedging into the rise, a mismatch' : 'confirms the drop'}.`; }
+  });
+
+  const r = horizon === 'daily' ? ip?.rsi15 : env.rsiD, bars = horizon === 'daily' ? '15-minute' : 'daily';
+  add('rsi', 'RSI (14)', ['daily', 'weekly', 'monthly'], r != null, 'Not enough bars.', (s) => {
+    if (r >= 70) s.dir = side(-1, 0.75); else if (r <= 30) s.dir = side(1, 0.75);
+    s.detail = `RSI ${r.toFixed(0)} on ${bars} bars: ${r >= 70 ? 'overbought' : r <= 30 ? 'oversold' : 'neutral'}.`;
+  });
+  return out;
+}
+
+// Agreement between SPY, SPX and QQQ gamma, and the change in 0DTE SPX net GEX since the open.
+function gammaWatch(env) {
+  const { S, horizon, lv, idx, flow } = env;
+  const a = sig('gagree', 'SPY / SPX / QQQ gamma agreement', ['daily', 'weekly', 'monthly']), d = sig('dgex', '0DTE net GEX since open', ['daily']);
+  const gx = idx?.spx?.groups?.[horizon], gq = idx?.qqq?.groups?.[horizon];
+  if (env.symbol !== 'SPY' || !gx || !gq || [lv.flip, gx.flip, gq.flip].some((f) => f == null)) { a.na = true; a.detail = 'Needs SPY, SPX and QQQ gamma with a flip (SPY chart only).'; }
+  else {
+    const reg = [lv, gx, gq].map((g) => (g.regime === 'positive' ? 1 : -1)).reduce((x, y) => x + y, 0);
+    const flips = [S > lv.flip, idx.spx.spot > gx.flip, idx.qqq.spot > gq.flip].map((x) => (x ? 1 : -1)).reduce((x, y) => x + y, 0);
+    if (reg === 3) a.dir.range = 0.75;
+    if (reg === -3) a.dir.move = 0.75;
+    if (flips === 3) { a.dir.bull = 0.75; a.dir.bear = -0.75; }
+    if (flips === -3) { a.dir.bear = 0.75; a.dir.bull = -0.75; }
+    a.detail = `Regime: ${reg === 3 ? 'all long gamma' : reg === -3 ? 'all short gamma' : 'mixed'}. Flip: ${flips === 3 ? 'all above' : flips === -3 ? 'all below' : 'mixed'}.`;
+  }
+  const o = flow?.open, l = flow?.last;
+  if (!flow?.live || !o || !l || o.exp !== l.exp || !o.net) { d.na = true; d.detail = 'Needs live SPX flow recorded since the open.'; }
+  else {
+    const c = (l.net - o.net) / Math.abs(o.net);
+    if (c > 0.3) d.dir = { range: 0.5 };
+    if (c < -0.3) d.dir = { move: 0.5 };
+    d.detail = `Net GEX ${c >= 0 ? 'up' : 'down'} ${pct(Math.abs(c), 0)} since the open. Open interest is fixed during the day, so this reflects price and time, not new positions.`;
+  }
+  return [a, d];
 }
 
 function vwapZones(env) {
@@ -295,7 +374,7 @@ export function entryPlan(legs, bias, env) {
   }
   // candidate trigger prices: VWAP lines + gamma levels within 1 sigma
   const cands = [];
-  if (ip) cands.push(['VWAP', ip.vwap], ['VWAP −1σ', ip.vwapDn], ['VWAP +1σ', ip.vwapUp], ['2D AVWAP', ip.avwap2]);
+  if (ip) cands.push(['VWAP', ip.vwap], ['2D AVWAP', ip.avwap2]);
   for (const [r, tag] of [[lv, ''], ...(all.daily !== lv ? [[all.daily, ' D']] : [])]) {
     if (!r) continue;
     for (const id of ['P1', 'P2', 'CW', 'PW', 'N1', 'FLIP']) if (r.levels[id]) cands.push([`${lbl(id)}${tag}`, r.levels[id].price]);

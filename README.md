@@ -39,7 +39,7 @@ The server refreshes the 30-minute access token automatically. Schwab requires s
 The paper bot needs an always-on instance and a persistent disk (Render's paid Starter plan). On a free plan the service sleeps when idle, which pauses the bot, and restarts wipe the paper account.
 
 ## Tabs
-- **Gamma Levels**: candlestick chart with toggleable Daily / Weekly / Monthly / Selected gamma levels, VWAP, VWAP bands and 2-day anchored VWAP; GEX by strike (net, call/put, absolute, volume, open interest); key-levels table; gamma profile; strike detail.
+- **Gamma Levels**: candlestick chart with toggleable Daily / Weekly / Monthly / Selected gamma levels, VWAP and 2-day anchored VWAP; GEX by strike (net, call/put, absolute, volume, open interest); key-levels table; gamma profile; strike detail.
 - **Strategy Builder**: 23 presets (incl. butterflies, broken-wing flies, flyagonals) or custom legs; payoff at any date / price / IV, greeks, P/L grid with spread prices, saved trades with notes.
 - **AI Trade Bot**: confluence matrix, IV & pricing, intraday profile, strategy leaderboard, trade ideas per horizon with entry triggers and profit targets, paper journal, level memory.
 - **Backtest (proxy)**: replays the bot over the last month of real price / VWAP / VIX data. **It is not a test of the gamma thesis**: historical open interest isn't freely available, so the gamma levels are a 20-day-average stand-in. It reports win rate next to the break-even win rate, average win/loss, return on risk, profit factor, max drawdown and largest loss. A forward test on real gamma levels is at the bottom.
@@ -60,7 +60,7 @@ GEX per strike = gamma × OI × 100 × S² × 1%, calls positive / puts negative
 ## Bot
 **Gamma is the main truth.** Gamma regime, distance to the flip and location vs the walls key the bot's learned memory, separately for Intraday (0–1 DTE), Weekly (~7 DTE) and Monthly (~30 DTE) horizons.
 
-**Confluence** (`public/js/confluence.js`): 20 signals vote for bull / bear / range / move theses and sell / buy premium: gamma regime, spot vs flip, location vs walls, stacked D/W/M levels, SPX gamma (regime and location, mapped to SPY), QQQ gamma, session VWAP, 2-day anchored VWAP, VWAP vs AVWAP, VWAP ≈ gamma-level zones, IV vs realized vol, VIX 1-year rank, put skew, term structure, intraday character, level memory, and three SPX flow signals (below). Default conviction rule: 6+ agreeing signals with a gamma veto (no trade the gamma regime argues against).
+**Confluence** (`public/js/confluence.js`): 27 signals vote for bull / bear / range / move theses and sell / buy premium: gamma regime, spot vs flip, location vs walls, stacked D/W/M levels, SPX gamma (regime and location, mapped to SPY), QQQ gamma, session VWAP, 2-day anchored VWAP, VWAP vs AVWAP, VWAP ≈ gamma-level zones, IV vs realized vol, VIX 1-year rank, put skew, term structure, intraday character, level memory, and three SPX flow signals (below). Default conviction rule: 6+ agreeing signals with a gamma veto (no trade the gamma regime argues against).
 
 **Strategies** (`public/js/bot.js`): 19 templates built from the live levels, including 10 in the butterfly family (plain, iron, broken-wing, max-pain, and three flyagonals). A preference setting ranks the butterfly family higher.
 
@@ -79,6 +79,21 @@ GEX per strike = gamma × OI × 100 × S² × 1%, calls positive / puts negative
 - **Power strike**: projected pin for the close.
 
 A swing is only known 3 snapshots after it happens, so results are measured over the 30 minutes after confirmation. A signal shows as n/a and does not vote until it has enough results (30 events, or 20 sessions for power strike) and a hit rate clearly above a coin flip (about 62% at 30 results). Status: Bot tab and `/api/flow`. `FLOW=off` stops recording.
+
+## Watch-only signals
+`WATCH` in `public/js/confluence.js` lists signals that are shown, logged and ranked but never count for or against a trade: opening range (30 min), prior day high/low/close, overnight gap, VIX direction today, RSI(14), SPY/SPX/QQQ gamma agreement, 0DTE net GEX since the open, plus 2-day AVWAP and VWAP vs AVWAP (they overlap session VWAP, which is now the only VWAP vote). Delete an id from `WATCH` to let the bot count it.
+
+NYSE advance-decline ($ADD) was tested on 179 sessions (Mar-Dec 2026) and left out: it moves with SPY in the same bar, and once price is known it added nothing to the move to the close or the next 30 minutes.
+
+## Confluence ranker
+`ranker.mjs` ranks every single signal and every combination of up to 6 by average deviation: the actual SPY move minus the expected move while those signals agreed (shown in SPX points, SPY x 10). Expected is the average move size priced by implied volatility for the window: to the close, to the next open, or 5 sessions out. Higher is better. "Any time" shows the same numbers with no signal.
+- **Price history**: about 180 sessions of 15-minute bars from Schwab (about 60 from Yahoo when not signed in), for the 11 signals that need no option chain. IV is the prior VIX close. Gamma signals are left out because past open interest is not available.
+- **Live log**: every signal, every 30 minutes from 10:00 to 15:30 ET on real-time data, in `DATA_DIR/signals/`. Needs `PAPER` on.
+
+Averages are over snapshots and the t-stat groups them by session. (Averaging per session first is biased against any trend signal, even on a random walk.) A row says "Holds up" only with 20+ independent sessions, a t-stat that clears a bar rising with the number of combinations tested, and an edge in both halves of the period. Treat even those as candidates until later sessions confirm them. The ranking does not change the bot's trades. Data: `/api/rank?src=history|live&win=close|gap|week&min=10`.
+
+## Daily review
+`review.mjs` writes `DATA_DIR/reviews/YYYY-MM-DD.json` at 16:30 ET each trading day: the kind of day it was, account P/L, what went right and wrong, why trades were skipped, how each logged signal did, and a root cause for every closed trade. A trade's result is split into price, time, volatility/quotes and costs by re-pricing its legs at their entry volatility, so the split is an estimate. Sessions missed while the server was off are filled in later and flagged. See the Paper Account tab, or `/api/reviews`.
 
 ## Archive
 On every trading day the server saves the full SPY, SPX and QQQ option chains (with the computed gamma levels) at 10:00, 12:30 and 15:45 ET, and the day's 1-minute and 5-minute bars for SPY, SPX, QQQ, VIX and /ES at 16:20 ET, to `DATA_DIR/archive/YYYY-MM-DD/` (gzipped JSON, about 3–5 MB a day). After a few weeks this is the data for a backtest on real gamma levels. Progress shows in the Backtest tab and at `/api/archive`. The server must be running at those times; a missed snapshot is taken up to 90 minutes late.

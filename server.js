@@ -22,6 +22,8 @@ import { computeLevels, groupExps } from './public/js/levels.js';
 import { createSchwab } from './schwab.mjs';
 import { startArchive } from './archive.mjs';
 import { startFlow } from './flow.mjs';
+import { startRanker } from './ranker.mjs';
+import { startReview } from './review.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 try { if (fs.existsSync(path.join(ROOT, '.env'))) process.loadEnvFile(path.join(ROOT, '.env')); } catch (e) { console.error('Could not read .env:', e.message); }
@@ -128,6 +130,7 @@ async function getGamma(sym) {
       const ex = groupExps(mkt, g, []);
       if (!ex.length) continue;
       const r = computeLevels(mkt, ex);
+      if (!r.total) continue; // Schwab sends zero open interest for some index expirations overnight: unknown, not "positive gamma"
       groups[g] = { regime: r.regime, total: r.total, flip: r.flip, em: r.em, exps: ex, levels: Object.fromEntries(Object.entries(r.levels).map(([k, v]) => [k, v.price])) };
     }
     return { symbol: sym, spot: mkt.spot, timestamp: raw.timestamp, basis: raw.basis ?? null, groups };
@@ -201,6 +204,11 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/schwab/disconnect' && req.method === 'POST') { cache.clear(); return sendJson(res, 200, schwab.disconnect()); }
     if (url.pathname === '/api/archive') return sendJson(res, 200, archive ? archive.status() : { off: true });
     if (url.pathname === '/api/flow') return sendJson(res, 200, flow.status());
+    if (url.pathname === '/api/rank') {
+      const q = Object.fromEntries(['src', 'win', 'min'].map((k) => [k, url.searchParams.get(k) || undefined]));
+      return sendJson(res, 200, await cached(`rank:${q.src}:${q.win}:${q.min}`, 10 * 60_000, () => ranker.report(q)));
+    }
+    if (url.pathname === '/api/reviews') return sendJson(res, review ? 200 : 503, review ? review.status() : { error: 'The daily review needs the paper trader.' });
     if (url.pathname === '/api/paper') {
       if (!trader) return sendJson(res, 503, { error: 'Paper trader is starting' });
       return sendJson(res, 200, trader.snapshot());
@@ -242,6 +250,12 @@ server.listen(PORT, () => {
 const cachedCandles = (s, tf) => cached(`candles:${s}:${tf}`, 60_000, () => getCandles(s, tf));
 const archive = process.env.ARCHIVE === 'off' ? null : startArchive({ dir: DATA_DIR, getChain: getCachedChain, getCandles: cachedCandles, getGamma });
 
+// Confluence ranker: compares the move each signal combination expected with what SPY did.
+// Logging live signals needs the paper trader's market context, so it starts with the trader below.
+const getHistory = async (s) => { if (!useSchwab()) throw new Error('Schwab not connected'); return cached(`history:${s}`, 60 * 60_000, () => schwab.bars(s)); };
+let ranker = startRanker({ dir: DATA_DIR, getCandles: cachedCandles, getHistory });
+let review = null; // daily session review, needs the paper account
+
 // Paper trader: runs the bot on a fake $10,000 account while this server is running.
 let trader = null;
 if (process.env.PAPER !== 'off') {
@@ -254,6 +268,8 @@ if (process.env.PAPER !== 'off') {
         getFlow: flow.status,
         dir: DATA_DIR,
       });
+      ranker = startRanker({ dir: DATA_DIR, getCandles: cachedCandles, getHistory, getContext: trader.context });
+      review = startReview({ dir: DATA_DIR, getCandles: cachedCandles, getAccount: () => { const s = trader.snapshot(); return { state: s.state, cfg: s.cfg }; }, getLog: ranker.log });
       console.log(`Paper trader running (state in ${path.join(DATA_DIR, 'paper-account.json')}). Keep this running during market hours.`);
     })
     .catch((e) => console.error('Paper trader failed to start:', e));

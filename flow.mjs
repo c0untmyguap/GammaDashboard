@@ -57,6 +57,7 @@ export function startFlow({ dir, getChain, record = true }) {
     const last = today.at(-1) || null, recent = result.days.at(-1) || null;
     return {
       live: Boolean(last) && hm >= 570 && hm <= 960 && Date.now() - last.t < 10 * 60e3,
+      open: today[0] && et(today[0].t).hm <= 585 ? today[0] : null, // only if recording began by 9:45
       last, msg, sessions: days.size, snapshots: [...days.values()].reduce((a, d) => a + d.length, 0),
       events: result.days.find((d) => d.date === date)?.events || [],
       recent: recent ? { date: recent.date, events: recent.events.slice(-12) } : null, stats: result.stats,
