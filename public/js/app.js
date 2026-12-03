@@ -920,7 +920,7 @@ async function loadArchiveStatus() {
     if (!r.ok) throw new Error();
     const s = await r.json();
     el.textContent = s.off ? 'archiving is turned off (ARCHIVE=off)'
-      : s.days ? `${s.days} trading day${s.days === 1 ? '' : 's'} archived since ${s.first}, ${s.snapshots} chain snapshots, ${s.mb} MB` : 'archiving starts at 10:00 ET on the next trading day';
+      : s.days ? `${s.days} trading day${s.days === 1 ? '' : 's'} archived since ${s.first}, ${s.snapshots} chain snapshots, ${s.gammaProfiles ?? 0} gamma profiles, ${s.mb} MB` : 'archiving starts at 10:00 ET on the next trading day';
   } catch { el.textContent = 'restart the server to start archiving'; }
 }
 
@@ -1084,7 +1084,7 @@ function renderReview() {
   $('rvBody').innerHTML = `<p><b>${m.type} day.</b> SPY ${m.close.toFixed(2)}, ${fmt.signed(m.move)} (${fmt.signed(m.sigma, 1)}σ) · range ${m.rangeSigma.toFixed(1)}σ · gap ${fmt.signed(m.gapSigma, 1)}σ${m.vix ? ` · VIX ${m.vixPrev.toFixed(1)} → ${m.vix.toFixed(1)}` : ''}.
     Account <b class="${r.account.pl >= 0 ? 'pos' : 'neg'}">${fmt.usd(r.account.pl)}</b> to ${fmt.usd(r.account.end)}.</p>
     ${list('What went right', r.right, 'pos')}${list('What went wrong', r.wrong, 'neg')}${r.notTraded.length ? list('Not traded', r.notTraded, '') : ''}
-    <p class="hint">Logged: ${r.data.checks} account checks, ${r.data.signalSlots} of 12 signal snapshots, ${r.data.flow} SPX flow snapshots.${r.late ? ' Written later from saved data.' : ''}</p>`;
+    <p class="hint">Logged: ${r.data.checks} account checks, ${r.data.signalSlots} of 12 signal snapshots, ${r.data.flow} SPX flow snapshots${r.data.gamma == null ? '' : `, ${r.data.gamma} of 26 SPX gamma profiles`}.${r.late ? ' Written later from saved data.' : ''}</p>`;
   if (r.trades.length) $('rvTrades').innerHTML = `<thead><tr><th>Trade</th><th>P/L</th><th>Price</th><th>Time</th><th>Vol / quotes</th><th>Costs</th><th>Root cause</th><th>Detail</th></tr></thead><tbody>${r.trades.map((t) => `<tr><td class="left">${t.name}</td>${num(t.pl)}${['price', 'time', 'vol', 'costs'].map((k) => num(t.parts[k])).join('')}<td class="left"><b>${t.cause}</b></td><td class="left hint" style="white-space:normal;min-width:260px">${t.notes.join(' ')}</td></tr>`).join('')}</tbody>`;
   if (r.signals.length) $('rvSignals').innerHTML = `<thead><tr><th>Signal that day</th><th>Call</th><th>Snapshots</th><th>Right</th><th>Avg move to close (SPX pts)</th></tr></thead><tbody>${r.signals.map((s) => `<tr><td class="left">${s.name}</td><td>${CHIP[s.thesis]}</td><td>${s.n}</td><td class="${s.right / s.n >= 0.5 ? 'pos' : 'neg'}">${s.right} (${fmt.pct(s.right / s.n, 0)})</td><td>${fmt.signed(s.pts, 1)}</td></tr>`).join('')}</tbody>`;
   const p = R.patterns;

@@ -19,6 +19,7 @@ function et(ms = Date.now()) {
 const dkey = (t, off) => new Date((t + off) * 1000).toISOString().slice(0, 10);
 const mean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
 const usd = (v) => `${v < 0 ? '-' : '+'}$${Math.abs(v).toFixed(0)}`;
+const GAMMA_FROM = '2026-12-03'; // first session with 15-minute gamma profiles
 export const REVIEW_AT = 16 * 60 + 30; // after the 16:05 settlement check
 
 // Trading sessions between entry and exit with no check during market hours = nobody watching targets and stops.
@@ -76,7 +77,7 @@ export function signalCard(rows, names, daily) {
   return [...by.values()].map((x) => ({ ...x, pts: x.pts / x.n })).sort((a, b) => b.right / b.n - a.right / a.n || b.n - a.n);
 }
 
-export function buildReview(date, { state, cfg, days, i, daily, vix, log, flowCount, late }) {
+export function buildReview(date, { state, cfg, days, i, daily, vix, log, flowCount, gammaCount, late }) {
   const checks = state.equity.filter((e) => { const x = et(e.t); return x.date === date && x.hm >= 570 && x.hm < 960; });
   const checked = new Set(state.equity.filter((e) => { const x = et(e.t); return x.hm >= 570 && x.hm < 960; }).map((e) => et(e.t).date));
   const onDay = state.equity.filter((e) => et(e.t).date === date), before = state.equity.filter((e) => et(e.t).date < date).at(-1);
@@ -86,11 +87,12 @@ export function buildReview(date, { state, cfg, days, i, daily, vix, log, flowCo
   const rows = log.rows.filter((r) => r.date === date), v = new Map(vix.candles.map((c) => [dkey(c.time, vix.gmtoffset || 0), c.close]));
   const market = dayRead(days[i], days[i - 1], v.get(days[i - 1].date) ?? 18, v.get(date));
   const activity = state.log.filter((l) => et(l.t).date === date).map((l) => l.msg).reverse();
-  const data = { checks: checks.length, signalSlots: rows.length, flow: flowCount(date), failed: activity.filter((m) => m.startsWith('Check failed')).length };
+  const data = { checks: checks.length, signalSlots: rows.length, flow: flowCount(date), gamma: gammaCount(date), failed: activity.filter((m) => m.startsWith('Check failed')).length };
   const r = { date, madeAt: Date.now(), late, market, account: { start, end, pl: end - start }, opened, trades, notTraded: activity.filter((m) => /stood aside|skipped|no 0DTE entry/.test(m)), signals: rows.length ? signalCard(rows, log.names, daily) : [], data };
   r.wrong = []; r.right = [];
   if (!data.checks) r.wrong.push(`No checks during market hours: the server was off${state.positions.some((p) => et(p.openedAt).date < date) || state.closed.some((p) => et(p.openedAt).date < date && et(Math.min(p.closedAt, p.expMs)).date >= date) ? ' while a trade was open' : ''}.`);
   else if (data.signalSlots < 12 && log.rows[0]?.date <= date) r.wrong.push(`Only ${data.signalSlots} of 12 signal snapshots were logged.`);
+  if (date >= GAMMA_FROM && data.gamma < 26) r.wrong.push(`Only ${data.gamma} of 26 SPX gamma profiles were archived (13 is normal on a half day).`);
   if (data.failed) r.wrong.push(`${data.failed} check${data.failed > 1 ? 's' : ''} failed (market data errors).`);
   if (r.notTraded.some((m) => /15-min delayed/.test(m))) r.wrong.push('Intraday trading was paused: option data was delayed.');
   if (r.notTraded.some((m) => /risk budget/.test(m) && /skipped/.test(m))) r.wrong.push('A conviction trade was skipped because it was too big for the risk budget.');
@@ -121,6 +123,7 @@ export function startReview({ dir, getCandles, getAccount, getLog }) {
   const root = path.join(dir, 'reviews'), all = new Map();
   try { for (const f of fs.readdirSync(root).filter((x) => /^\d{4}-\d{2}-\d{2}\.json$/.test(x))) { try { all.set(f.slice(0, 10), JSON.parse(fs.readFileSync(path.join(root, f), 'utf8'))); } catch { /* rebuilt below */ } } } catch { /* none yet */ }
   const flowCount = (d) => { try { return fs.readFileSync(path.join(dir, 'flow', `${d}.jsonl`), 'utf8').split('\n').filter((l) => l.trim()).length; } catch { return 0; } };
+  const gammaCount = (d) => { try { return fs.readdirSync(path.join(dir, 'archive', d)).filter((f) => /^SPX-gamma-\d{4}\.json\.gz$/.test(f)).length; } catch { return 0; } };
   let busy = false, lastTry = 0, msg = 'The first review runs after the next close.';
 
   async function tick() {
@@ -135,7 +138,7 @@ export function startReview({ dir, getCandles, getAccount, getLog }) {
         if (date < cfg.startDate || date > now.date || (date === now.date && now.hm < REVIEW_AT)) continue;
         const closedThen = state.closed.filter((p) => et(p.closedAt).date === date).length, old = all.get(date);
         if (old && old.trades.length === closedThen) continue; // rebuilt only if a trade was settled after the review was made
-        const r = buildReview(date, { state, cfg, days, i, daily, vix, log: getLog(), flowCount, late: date !== now.date });
+        const r = buildReview(date, { state, cfg, days, i, daily, vix, log: getLog(), flowCount, gammaCount, late: date !== now.date });
         fs.mkdirSync(root, { recursive: true });
         fs.writeFileSync(path.join(root, `${date}.json`), JSON.stringify(r));
         all.set(date, r);

@@ -251,7 +251,7 @@ server.listen(PORT, () => {
   console.log(`Options data: ${useSchwab() ? `Schwab real-time (sign-in valid ${st.hoursLeft.toFixed(0)} more hours)` : st.configured ? 'CBOE delayed; Schwab configured but not signed in (use the Data button in the app)' : 'CBOE delayed (Schwab not configured)'}.`);
 });
 
-// Archive: saves real chains (3x a day) and intraday bars every trading day for a future real-gamma backtest.
+// Archive: saves real chains (every 30 min), gamma profiles (every 15 min) and intraday bars every trading day for a future real-gamma backtest.
 const cachedCandles = (s, tf) => cached(`candles:${s}:${tf}`, 60_000, () => getCandles(s, tf));
 const archive = process.env.ARCHIVE === 'off' ? null : startArchive({ dir: DATA_DIR, getChain: getCachedChain, getCandles: cachedCandles, getGamma });
 
