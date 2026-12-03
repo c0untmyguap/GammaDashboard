@@ -77,13 +77,15 @@ export function initBuilder() {
 }
 
 export function setBuilderMarket(mkt, results) {
-  const first = !B.mkt;
+  const first = !B.mkt, switched = B.mkt && B.mkt.symbol !== mkt.symbol;
   B.mkt = mkt;
   B.results = results;
   const sel = $('presetExp');
   const prev = sel.value;
   sel.innerHTML = mkt.exps.slice(0, 40).map((e) => `<option value="${e}">${fmtExp(e)} · ${Math.max(dte(e), 0).toFixed(1)}d</option>`).join('');
   sel.value = mkt.exps.includes(prev) ? prev : mkt.exps.find((e) => dte(e) >= 4) || mkt.exps[0];
+  // Another ticker has other strikes and prices: rebuild the preset, or start empty for custom legs
+  if (switched) { if (PRESETS[B.name]) B.legs = buildPreset(mkt, B.name, sel.value); else { B.legs = []; B.name = 'Custom'; } }
   // Drop legs whose expiration has passed
   B.legs = B.legs.filter((l) => l.type === 'S' || mkt.byExp.has(l.exp));
   if (first && !B.legs.length) { B.name = 'Iron Condor'; B.legs = buildPreset(mkt, 'Iron Condor', sel.value); }
@@ -367,6 +369,7 @@ function initSaved() {
     const t = saved.find((x) => x.id === +row.dataset.sid);
     if (act?.dataset.act === 'load') {
       e.stopPropagation();
+      if (t.symbol !== B.mkt.symbol) { alert(`This is a ${t.symbol} trade. Switch the ticker to ${t.symbol} first, then load it.`); return; }
       const expired = t.legs.some((l) => l.type !== 'S' && !B.mkt.byExp.has(l.exp));
       if (expired) { alert('This trade has expired legs, so it cannot be loaded into the builder. Its saved details are still shown below.'); return; }
       loadStrategy(t.legs.map((l, i) => ({ ...l, id: Date.now() + i })), t.strategy);
@@ -452,7 +455,7 @@ function renderSaved() {
     const s = t.stats;
     const main = `<tr class="saved-row" data-sid="${t.id}">
       <td>${new Date(t.savedAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</td>
-      <td style="font-family:Inter"><b>${esc(t.name)}</b>${t.symbol !== m.symbol ? ` <span class="dist">${t.symbol}</span>` : ''}</td>
+      <td style="font-family:Inter"><b>${esc(t.name)}</b>${t.symbol !== m.symbol ? ` <span class="dist">${esc(t.symbol)}</span>` : ''}</td>
       <td>${describeLegs(t.legs)}</td>
       <td>${t.spot.toFixed(2)}</td>
       <td>${fmtPx(t.entryPx)}</td>

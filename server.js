@@ -5,6 +5,7 @@
 //
 // Settings come from environment variables or a .env file next to this one (see .env.example):
 //   PORT               port to listen on (default 5173)
+//   HOST               address to listen on (default: this computer only, or every address when APP_PASSWORD is set)
 //   APP_PASSWORD       require this password (HTTP Basic auth, any username) for every page and API call
 //   DATA_DIR           folder for the paper account and Schwab sign-in files (default ./data)
 //   PAPER=off          don't run the paper-trading bot
@@ -32,6 +33,9 @@ const PORT = process.env.PORT || 5173;
 const PUBLIC = path.join(ROOT, 'public');
 const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
 const PASSWORD = process.env.APP_PASSWORD || '';
+// Without a password only this computer can connect. Hosting sites (Render) need every address.
+const HOST = process.env.HOST || (PASSWORD || process.env.RENDER ? undefined : '127.0.0.1');
+const LOCAL_ONLY = ['localhost', '127.0.0.1', '::1'].includes(HOST);
 const UA = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36' };
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
@@ -41,7 +45,12 @@ async function cached(key, ttlMs, fn) {
   const hit = cache.get(key);
   if (hit && Date.now() - hit.t < ttlMs) return hit.v;
   if (inflight.has(key)) return inflight.get(key);
-  const p = fn().then((v) => { cache.set(key, { t: Date.now(), v }); return v; }).finally(() => inflight.delete(key));
+  const p = fn().then((v) => {
+    cache.delete(key);
+    cache.set(key, { t: Date.now(), v });
+    while (cache.size > 150) cache.delete(cache.keys().next().value); // oldest first
+    return v;
+  }).finally(() => inflight.delete(key));
   inflight.set(key, p);
   return p;
 }
@@ -77,7 +86,7 @@ async function getChain(sym) {
 
 async function getCboeChain(sym) {
   const src = CHAIN_SRC[sym] || { cboe: sym, roots: [sym] };
-  const r = await fetch(`https://cdn.cboe.com/api/global/delayed_quotes/options/${src.cboe}.json`, { headers: UA });
+  const r = await fetch(`https://cdn.cboe.com/api/global/delayed_quotes/options/${src.cboe}.json`, { headers: UA, signal: AbortSignal.timeout(30e3) });
   if (!r.ok) throw new Error(`CBOE returned ${r.status} for ${sym}`);
   const d = await r.json();
   const { options, ...quote } = d.data;
@@ -142,7 +151,7 @@ const INTERVALS = { '1m': ['1m', '1d'], '5m': ['5m', '5d'], '15m': ['15m', '1mo'
 async function getCandles(sym, tf) {
   const [interval, range] = INTERVALS[tf] || INTERVALS['5m'];
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(YAHOO[sym] || sym)}?interval=${interval}&range=${range}&includePrePost=false`;
-  const r = await fetch(url, { headers: UA });
+  const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(20e3) });
   if (!r.ok) throw new Error(`Yahoo returned ${r.status}`);
   const d = await r.json();
   const res = d.chart && d.chart.result && d.chart.result[0];
@@ -181,9 +190,20 @@ function authorized(req) {
   return crypto.timingSafeEqual(a, b);
 }
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host}`);
+// Other websites open in your browser must not be able to use this server: not by posting to it, and (when only this
+// computer may connect) not by pointing their own name at it.
+function fromElsewhere(req) {
+  const host = req.headers.host || '';
+  if (LOCAL_ONLY && !/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host)) return true;
+  if (req.method === 'GET' || req.method === 'HEAD' || !req.headers.origin) return false;
+  try { return new URL(req.headers.origin).host !== host; } catch { return true; }
+}
+
+async function handle(req, res) {
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch { res.writeHead(400); return res.end('Bad request'); }
   if (url.pathname === '/healthz') { res.writeHead(200); return res.end('ok'); } // for hosting health checks
+  if (fromElsewhere(req)) { res.writeHead(403); return res.end('Forbidden'); }
   if (!authorized(req)) {
     res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="GammaDesk", charset="UTF-8"' });
     return res.end('Password required');
@@ -238,15 +258,18 @@ const server = http.createServer(async (req, res) => {
       res.end(buf);
     });
   } catch (e) {
-    sendJson(res, 502, { error: e.message });
+    if (res.headersSent) return res.end();
+    sendJson(res, e instanceof URIError ? 400 : 502, { error: e.message });
   }
-});
+}
+const server = http.createServer(handle);
 
 // SPX flow: P/C divergence, AG/NG shifts and power strike, scored on what price did next.
 const flow = startFlow({ dir: DATA_DIR, getChain: getCachedChain, record: process.env.FLOW !== 'off' });
 
-server.listen(PORT, () => {
-  console.log(`GammaDesk running at http://localhost:${PORT}${PASSWORD ? ' (password protected)' : ''}`);
+if (LOCAL_ONLY) http.createServer(handle).on('error', () => { /* no IPv6 here */ }).listen({ port: PORT, host: '::1' }); // "localhost" can mean either address
+server.listen({ port: PORT, host: HOST === 'localhost' || HOST === '::1' ? '127.0.0.1' : HOST }, () => {
+  console.log(`GammaDesk running at http://localhost:${PORT}${PASSWORD ? ' (password protected)' : LOCAL_ONLY ? ' (this computer only; set APP_PASSWORD to allow other devices)' : ' (OPEN to other devices without a password)'}`);
   const st = schwab.status();
   console.log(`Options data: ${useSchwab() ? `Schwab real-time (sign-in valid ${st.hoursLeft.toFixed(0)} more hours)` : st.configured ? 'CBOE delayed; Schwab configured but not signed in (use the Data button in the app)' : 'CBOE delayed (Schwab not configured)'}.`);
 });
@@ -264,7 +287,7 @@ let review = null; // daily session review, needs the paper account
 
 // Paper trader: runs the bot on a fake $10,000 account while this server is running.
 let trader = null;
-if (process.env.PAPER !== 'off') {
+function startTrader() {
   import('./trader.mjs')
     .then((m) => {
       trader = m.start({
@@ -278,5 +301,9 @@ if (process.env.PAPER !== 'off') {
       review = startReview({ dir: DATA_DIR, getCandles: cachedCandles, getAccount: () => { const s = trader.snapshot(); return { state: s.state, cfg: s.cfg }; }, getLog: ranker.log });
       console.log(`Paper trader running (state in ${path.join(DATA_DIR, 'paper-account.json')}). Keep this running during market hours.`);
     })
-    .catch((e) => console.error('Paper trader failed to start:', e));
+    .catch((e) => {
+      console.error('Paper trader failed to start:', e.message);
+      if (!trader) setTimeout(startTrader, 60e3); // e.g. the account file was locked for a moment
+    });
 }
+if (process.env.PAPER !== 'off') startTrader();

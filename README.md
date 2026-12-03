@@ -16,7 +16,8 @@ Optional settings (environment variables, or a `.env` file next to `server.js`; 
 | Variable | Default | Purpose |
 |---|---|---|
 | `PORT` | `5173` | Port to listen on |
-| `APP_PASSWORD` | _(none)_ | If set, every page and API call asks for this password (any username) |
+| `APP_PASSWORD` | _(none)_ | If set, every page and API call asks for this password (any username), and other devices on your network can connect. Without it only this computer can |
+| `HOST` | _(see above)_ | Address to listen on, if you need something else |
 | `DATA_DIR` | `./data` | Where the paper account and the bot's memory are stored |
 | `PAPER` | _(on)_ | Set to `off` to disable the paper-trading bot |
 | `ARCHIVE` | _(on)_ | Set to `off` to stop saving daily option chains and bars (see Archive) |
@@ -101,6 +102,8 @@ Results through Dec 2, 2026 (167 sessions, 3,986 combinations): nothing proven. 
 
 ## Keeping it running
 `node keep-alive.mjs` starts the server when nothing answers on the port and restarts it if it stops or hangs. If you started the server by hand it only watches, then takes over when that one stops. `npm run restart` restarts the server it runs; `node keep-alive.mjs stop` stops both. Log: `DATA_DIR/server.log`. To start it when you sign in to Windows, put a shortcut to it in the Startup folder (`shell:startup`); delete the shortcut to turn that off. The computer still has to be awake.
+
+The paper account and the bot's memory are saved crash-safe, with an hourly `*.backup.json` beside them. A damaged or missing account file is restored from its backup. To start a new account on purpose, stop the server and delete `paper-account.json` and `paper-account.backup.json`.
 
 ## Daily review
 `review.mjs` writes `DATA_DIR/reviews/YYYY-MM-DD.json` at 16:30 ET each trading day: the kind of day it was, account P/L, what went right and wrong, why trades were skipped, how each logged signal did, and a root cause for every closed trade. A trade's result is split into price, time, volatility/quotes and costs by re-pricing its legs at their entry volatility, so the split is an estimate. Sessions missed while the server was off are filled in later and flagged. See the Paper Account tab, or `/api/reviews`.

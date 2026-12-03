@@ -44,7 +44,15 @@ export function bsGamma(S, K, T, sigma, q = CFG.q, r = CFG.r) {
   return (Math.exp(-q * T) * pdf(d1)) / (S * sigma * sq);
 }
 
-// Expirations settle at 16:00 New York time.
+// Minutes after midnight ET when the US market closes: 13:00 on early-close days, else 16:00. Early closes are the day after
+// Thanksgiving, and July 3 and December 24 when they fall on Monday to Thursday (on a Friday the market is closed).
+export function closeMin(date) {
+  const [y, m, d] = date.split('-').map(Number), dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+  const eve = (m === 7 && d === 3) || (m === 12 && d === 24);
+  return (eve && dow >= 1 && dow <= 4) || (m === 11 && dow === 5 && d >= 23 && d <= 29) ? 780 : 960;
+}
+
+// Expirations settle at the close, New York time.
 function nyOffsetHours(d) {
   const s = d.toLocaleString('en-US', { timeZone: 'America/New_York', timeZoneName: 'shortOffset' });
   const m = s.match(/GMT([+-]\d+)/);
@@ -55,7 +63,7 @@ export function expiryMs(e) {
   if (expCache.has(e)) return expCache.get(e);
   const [y, m, d] = e.split('-').map(Number);
   const off = nyOffsetHours(new Date(Date.UTC(y, m - 1, d, 20)));
-  const ms = Date.UTC(y, m - 1, d, 16 - off);
+  const ms = Date.UTC(y, m - 1, d, closeMin(e) / 60 - off);
   expCache.set(e, ms);
   return ms;
 }

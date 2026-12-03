@@ -482,7 +482,7 @@ export function sampleTrades(mkt, lv, horizon, mode, n = 3) {
 export function addPaperTrade(tr, horizon = tr.horizon) {
   brain.journal.unshift({
     id: Date.now() + Math.random(), created: Date.now(), strat: tr.t.id, name: tr.t.name, ctx: tr.ctx.key, horizon,
-    legs: tr.legs, spot: tr.legs.length ? tr.spotAtEntry : null, cost: tr.cost, risk: tr.risk,
+    symbol: tr.symbol, legs: tr.legs, spot: tr.legs.length ? tr.spotAtEntry : null, cost: tr.cost, risk: tr.risk,
     exp: new Date(firstExpiryMs(tr.legs)).toISOString(), expDate: tr.exp, status: 'open', pl: null, closePx: null,
     ...(tr.extra || {}),
   });
@@ -490,7 +490,7 @@ export function addPaperTrade(tr, horizon = tr.horizon) {
 }
 
 export async function scoreJournal(symbol) {
-  const due = brain.journal.filter((j) => j.status === 'open' && Date.now() > expiryMs(j.expDate) + 3600e3);
+  const due = brain.journal.filter((j) => j.status === 'open' && Date.now() > expiryMs(j.expDate) + 3600e3 && (!j.symbol || j.symbol === symbol)); // another ticker's trades wait for that ticker
   if (!due.length) return { scored: 0, pending: brain.journal.filter((j) => j.status === 'open').length };
   const { candles } = await loadCandles(symbol, '1d');
   const closeOn = (date) => {
@@ -500,7 +500,7 @@ export async function scoreJournal(symbol) {
   let scored = 0;
   for (const j of due) {
     const px = closeOn(j.expDate);
-    if (px == null) continue;
+    if (px == null || (!j.symbol && j.spot && Math.abs(px / j.spot - 1) > 0.2)) continue; // old entries have no ticker: skip a price that can't be theirs
     const pl = positionAt(j.legs, px, expiryMs(j.expDate)).pl;
     j.pl = pl; j.closePx = px; j.status = pl > 0 ? 'win' : 'loss';
     const ce = cell(j.ctx, j.strat);
@@ -513,7 +513,7 @@ export async function scoreJournal(symbol) {
 
 export function markJournal(mkt) {
   return brain.journal.map((j) => {
-    if (j.status !== 'open' || !mkt) return { ...j, mark: j.pl };
+    if (j.status !== 'open' || !mkt || (j.symbol && j.symbol !== mkt.symbol)) return { ...j, mark: j.pl };
     const live = j.legs.every((l) => l.type === 'S' || mkt.byExp.has(l.exp) || expiryMs(l.exp) < Date.now());
     return { ...j, mark: live ? positionAt(j.legs, mkt.spot, Math.min(Date.now(), expiryMs(j.expDate))).pl : null };
   });

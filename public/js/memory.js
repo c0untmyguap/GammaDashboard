@@ -2,7 +2,7 @@
 // actually did in that session (pin toward P1, wall holds, range vs expected move by regime).
 // This is real-data learning; it grows by one session every trading day the app is opened.
 const KEY = 'gammadesk.levelmem.v1';
-const KEEP = 250;
+const KEEP = 750;
 
 let mem = (() => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } })();
 const persist = () => { try { localStorage.setItem(KEY, JSON.stringify(mem)); } catch { /* ignore */ } };
@@ -26,8 +26,9 @@ const pick = (r) => r && {
 // Keep the earliest snapshot per session so levels are never peeked from later in the day.
 export function snapshot(mkt, results) {
   const date = targetSession(mkt.timestamp);
-  if (mem[date] || !results.daily) return;
-  mem[date] = { date, symbol: mkt.symbol, takenAt: mkt.timestamp, spot: mkt.spot, daily: pick(results.daily), weekly: pick(results.weekly) };
+  const key = `${date}|${mkt.symbol}`; // one per session and ticker (older entries are keyed by date alone)
+  if (mem[key] || mem[date]?.symbol === mkt.symbol || !results.daily) return;
+  mem[key] = { date, symbol: mkt.symbol, takenAt: mkt.timestamp, spot: mkt.spot, daily: pick(results.daily), weekly: pick(results.weekly) };
   const keys = Object.keys(mem).sort();
   while (keys.length > KEEP) delete mem[keys.shift()];
   persist();
@@ -37,12 +38,12 @@ export function snapshot(mkt, results) {
 export function levelStats(symbol, daily, off = 0) {
   if (!daily?.length) return null;
   const bars = new Map(daily.map((c) => [new Date((c.time + off) * 1000).toISOString().slice(0, 10), c]));
-  const today = new Date(Date.now() + off * 1000).toISOString().slice(0, 10);
+  const nowEt = new Date(Date.now() + off * 1000).toISOString(), today = nowEt.slice(0, 10);
   const s = { n: 0, toward: 0, pinned: 0, cwTests: 0, cwHolds: 0, pwTests: 0, pwHolds: 0, pos: [], neg: [], sessions: [] };
   for (const snap of Object.values(mem)) {
     if (snap.symbol !== symbol || !snap.daily) continue;
     const c = bars.get(snap.date);
-    if (!c || (snap.date === today && new Date().getUTCHours() < 21)) continue; // session not finished
+    if (!c || (snap.date === today && +nowEt.slice(11, 13) < 16)) continue; // session not finished
     const L = snap.daily;
     const row = { date: snap.date, regime: L.regime, open: c.open, high: c.high, low: c.low, close: c.close };
     s.n++;

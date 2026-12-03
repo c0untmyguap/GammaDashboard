@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { positionAt } from './public/js/strategies.js';
 import { outcomes } from './ranker.mjs';
+import { closeMin } from './public/js/math.js';
 
 const fmtET = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 function et(ms = Date.now()) {
@@ -36,7 +37,7 @@ export function explainTrade(p, days, checked, cfg) {
   const held = sessionsHeld(days, t0, t1), missed = held.filter((d) => !checked.has(d.date)).map((d) => d.date);
   // Would a check at the close of a missed session have hit the target? Model estimate at entry volatility, after exit costs.
   const fees = opt.reduce((a, l) => a + l.qty, 0) * cfg.feePerContract * 2;
-  const closeMs = (date) => t0 + Math.round((Date.parse(date) - Date.parse(et(t0).date)) / 864e5) * 864e5 + (960 - et(t0).hm) * 6e4;
+  const closeMs = (date) => t0 + Math.round((Date.parse(date) - Date.parse(et(t0).date)) / 864e5) * 864e5 + (closeMin(date) - et(t0).hm) * 6e4;
   const hit = missed.map((d) => held.find((x) => x.date === d)).find((d) => closeMs(d.date) < p.expMs && V(d.close, closeMs(d.date)) - p.costLot - slip - fees >= p.targetLot);
   const sd = p.entry?.sm ?? S0 * mean(opt.map((l) => l.iv)) * Math.sqrt(Math.max(p.expMs - t0, 36e5) / (365 * 864e5)), move = S1 - S0;
   const rightWay = p.bias === 'bull' ? move > 0 : p.bias === 'bear' ? move < 0 : p.bias === 'range' ? Math.abs(move) <= sd * 0.8 : Math.abs(move) >= sd * 0.8;
@@ -87,12 +88,13 @@ export function buildReview(date, { state, cfg, days, i, daily, vix, log, flowCo
   const rows = log.rows.filter((r) => r.date === date), v = new Map(vix.candles.map((c) => [dkey(c.time, vix.gmtoffset || 0), c.close]));
   const market = dayRead(days[i], days[i - 1], v.get(days[i - 1].date) ?? 18, v.get(date));
   const activity = state.log.filter((l) => et(l.t).date === date).map((l) => l.msg).reverse();
-  const data = { checks: checks.length, signalSlots: rows.length, flow: flowCount(date), gamma: gammaCount(date), failed: activity.filter((m) => m.startsWith('Check failed')).length };
+  const close = closeMin(date), slots = (close - 600) / 30, gammaSlots = (close - 585) / 15 + 1; // 12 and 26, fewer on early-close days
+  const data = { checks: checks.length, signalSlots: rows.length, slots, gammaSlots, flow: flowCount(date), gamma: gammaCount(date), failed: activity.filter((m) => m.startsWith('Check failed')).length };
   const r = { date, madeAt: Date.now(), late, market, account: { start, end, pl: end - start }, opened, trades, notTraded: activity.filter((m) => /stood aside|skipped|no 0DTE entry/.test(m)), signals: rows.length ? signalCard(rows, log.names, daily) : [], data };
   r.wrong = []; r.right = [];
   if (!data.checks) r.wrong.push(`No checks during market hours: the server was off${state.positions.some((p) => et(p.openedAt).date < date) || state.closed.some((p) => et(p.openedAt).date < date && et(Math.min(p.closedAt, p.expMs)).date >= date) ? ' while a trade was open' : ''}.`);
-  else if (data.signalSlots < 12 && log.rows[0]?.date <= date) r.wrong.push(`Only ${data.signalSlots} of 12 signal snapshots were logged.`);
-  if (date >= GAMMA_FROM && data.gamma < 26) r.wrong.push(`Only ${data.gamma} of 26 SPX gamma profiles were archived (13 is normal on a half day).`);
+  else if (data.signalSlots < slots && log.rows[0]?.date <= date) r.wrong.push(`Only ${data.signalSlots} of ${slots} signal snapshots were logged.`);
+  if (date >= GAMMA_FROM && data.gamma < gammaSlots) r.wrong.push(`Only ${data.gamma} of ${gammaSlots} SPX gamma profiles were archived.`);
   if (data.failed) r.wrong.push(`${data.failed} check${data.failed > 1 ? 's' : ''} failed (market data errors).`);
   if (r.notTraded.some((m) => /15-min delayed/.test(m))) r.wrong.push('Intraday trading was paused: option data was delayed.');
   if (r.notTraded.some((m) => /risk budget/.test(m) && /skipped/.test(m))) r.wrong.push('A conviction trade was skipped because it was too big for the risk budget.');

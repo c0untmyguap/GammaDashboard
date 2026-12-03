@@ -312,7 +312,7 @@ function vwapZones(env) {
   if (!ip) return [];
   const lines = [['VWAP', ip.vwap], ['2D AVWAP', ip.avwap2]];
   const levels = [];
-  for (const [r, tag] of [[lv, ''], ...(all.daily !== lv ? [[all.daily, ' D']] : [])]) {
+  for (const [r, tag] of [[lv, ''], ...(all.daily && all.daily !== lv ? [[all.daily, ' D']] : [])]) {
     if (!r) continue;
     for (const id of ['P1', 'P2', 'CW', 'PW', 'N1', 'FLIP']) if (r.levels[id]) levels.push([`${lbl(id)}${tag}`, r.levels[id].price]);
   }
@@ -375,7 +375,7 @@ export function entryPlan(legs, bias, env) {
   // candidate trigger prices: VWAP lines + gamma levels within 1 sigma
   const cands = [];
   if (ip) cands.push(['VWAP', ip.vwap], ['2D AVWAP', ip.avwap2]);
-  for (const [r, tag] of [[lv, ''], ...(all.daily !== lv ? [[all.daily, ' D']] : [])]) {
+  for (const [r, tag] of [[lv, ''], ...(all.daily && all.daily !== lv ? [[all.daily, ' D']] : [])]) {
     if (!r) continue;
     for (const id of ['P1', 'P2', 'CW', 'PW', 'N1', 'FLIP']) if (r.levels[id]) cands.push([`${lbl(id)}${tag}`, r.levels[id].price]);
   }

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { buildMarket } from './public/js/data.js';
 import { computeLevels, groupExps } from './public/js/levels.js';
+import { closeMin } from './public/js/math.js';
 import { flowSnapshot, analyzeFlow } from './public/js/flow.js';
 
 const EVERY = 3 * 60e3;
@@ -33,7 +34,7 @@ export function startFlow({ dir, getChain, record = true }) {
 
   async function tick() {
     const t = et();
-    if (busy || ['Sat', 'Sun'].includes(t.dow) || t.hm < 570 || t.hm > 960 || Date.now() - lastTry < EVERY - 5e3) return;
+    if (busy || ['Sat', 'Sun'].includes(t.dow) || t.hm < 570 || t.hm > closeMin(t.date) || Date.now() - lastTry < EVERY - 5e3) return;
     busy = true;
     lastTry = Date.now();
     try {
@@ -42,7 +43,9 @@ export function startFlow({ dir, getChain, record = true }) {
       if (!String(raw.quote?.last_trade_time || '').startsWith(t.date)) { msg = 'No SPX trades yet today.'; return; }
       const mkt = buildMarket(raw), ex = groupExps(mkt, 'daily', []);
       if (!ex.length) return;
-      const snap = { ...flowSnapshot(mkt, computeLevels(mkt, ex), Date.now()), exp: ex[0] };
+      const lv = computeLevels(mkt, ex);
+      if (!lv.total) { msg = 'Waiting: the SPX feed has no open interest right now.'; return; }
+      const snap = { ...flowSnapshot(mkt, lv, Date.now()), exp: ex[0] };
       fs.mkdirSync(root, { recursive: true });
       fs.appendFileSync(path.join(root, `${t.date}.jsonl`), `${JSON.stringify(snap)}\n`);
       if (!days.has(t.date)) days.set(t.date, []);
@@ -56,7 +59,7 @@ export function startFlow({ dir, getChain, record = true }) {
     const { date, hm } = et(), today = days.get(date) || [];
     const last = today.at(-1) || null, recent = result.days.at(-1) || null;
     return {
-      live: Boolean(last) && hm >= 570 && hm <= 960 && Date.now() - last.t < 10 * 60e3,
+      live: Boolean(last) && hm >= 570 && hm <= closeMin(date) && Date.now() - last.t < 10 * 60e3,
       open: today[0] && et(today[0].t).hm <= 585 ? today[0] : null, // only if recording began by 9:45
       last, msg, sessions: days.size, snapshots: [...days.values()].reduce((a, d) => a + d.length, 0),
       events: result.days.find((d) => d.date === date)?.events || [],

@@ -14,6 +14,7 @@
 // brief reading would weigh as much as days that held, which makes every trend signal look bad even on a random walk.
 import fs from 'node:fs';
 import path from 'node:path';
+import { closeMin } from './public/js/math.js';
 import { buildSignals } from './public/js/confluence.js';
 import { withClock } from './public/js/math.js';
 import { sessions, intradayProfile, realizedVol, rsi, vixStats } from './public/js/indicators.js';
@@ -59,7 +60,7 @@ export function outcomes(rows, win, daily) {
     if (win === 'gap' && hm < 930) return []; // only the last half hour is a fair time to hold for tomorrow's open
     const end = win === 'close' ? c[i].close : win === 'gap' ? c[i + 1]?.open : c[i + 5]?.close;
     if (end == null) return [];
-    const dayFrac = win === 'close' ? (0.65 * Math.max(15, 960 - hm)) / 390 : win === 'gap' ? 0.35 : 5; // a day's variance: about 65% session, 35% overnight
+    const dayFrac = win === 'close' ? (0.65 * Math.max(15, closeMin(r.date) - hm)) / 390 : win === 'gap' ? 0.35 : 5; // a day's variance: about 65% session, 35% overnight
     const sd = r.iv[h] * Math.sqrt(dayFrac / 252); // as a fraction of price
     return [{ date: r.date, t: r.t, sig: r.sig[h] || {}, z: (end / r.S - 1) / sd, sdPts: sd * r.S * 10 }]; // SPX points = SPY x 10
   });
@@ -181,7 +182,7 @@ export function startRanker({ dir, getCandles, getHistory, getContext }) {
 
   async function tick() {
     const t = et(), slot = Math.floor(t.hm / 30) * 30, key = `${t.date} ${slot}`;
-    if (!getContext || busy || key === lastSlot || ['Sat', 'Sun'].includes(t.dow) || slot < 600 || slot > 930 || t.hm - slot > 10) return;
+    if (!getContext || busy || key === lastSlot || ['Sat', 'Sun'].includes(t.dow) || slot < 600 || slot > closeMin(t.date) - 30 || t.hm - slot > 10) return;
     if (rows.some((r) => r.slot === key)) { lastSlot = key; return; }
     busy = true;
     try {

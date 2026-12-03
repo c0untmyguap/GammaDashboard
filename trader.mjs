@@ -4,13 +4,15 @@
 //   09:35+   train the bot on each horizon's live setup (once per session)
 //   10:00+   open the top conviction pick per horizon (intraday until 13:30 and only on real-time data,
 //            weekly/monthly until 15:00)
-//   every 5m mark open positions with real (15-min delayed) chain mids; close on profit target / stop
+//   all day  mark open positions at chain mids, every 2 min on real-time data (5 min if delayed); close on target / stop
 //   16:05+   settle positions expiring today at the closing price
+// On early-close days (13:00) every afternoon time moves 3 hours earlier.
 // State is saved to data/paper-account.json; the bot's learned memory to data/paper-brain.json.
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildMarket, nearestStrike } from './public/js/data.js';
-import { expiryMs, yearsTo } from './public/js/math.js';
+import { expiryMs, yearsTo, closeMin } from './public/js/math.js';
+import { readJson, writeJson } from './safefile.mjs';
 import { computeLevels, groupExps } from './public/js/levels.js';
 import { intradayProfile, realizedVol, rsi, vixStats, ivProfile } from './public/js/indicators.js';
 import { buildSignals, scoreTemplate, qualifies, entryPlan } from './public/js/confluence.js';
@@ -34,6 +36,7 @@ export const CFG = {
   slipPerLeg: 0.02, // $ per share worse than mid on every leg, each side
   feePerContract: 0.65, // per contract per side
   checkEveryMs: 5 * 60e3,
+  minTargetLot: 5, // skip trades whose profit target is under $5 per lot: not worth the fills
   intradayNeedsRealtime: true, // no 0DTE entries on delayed quotes
 };
 const HZ = ['daily', 'weekly', 'monthly'];
@@ -48,16 +51,17 @@ let lastRun = 0;
 const file = (n) => path.join(ctx.dir, n);
 function load() {
   fs.mkdirSync(ctx.dir, { recursive: true });
-  try { state = JSON.parse(fs.readFileSync(file('paper-account.json'), 'utf8')); } catch { state = null; }
+  // Only a file that was never there starts a new account; an unreadable one throws, and the server tries again in a minute.
+  state = readJson(file('paper-account.json'), { backup: true });
   if (!state) {
     state = { created: Date.now(), startCapital: CFG.startCapital, realized: 0, positions: [], closed: [], equity: [], log: [], sessions: {}, trainedOn: {} };
     log(`Paper account opened with $${CFG.startCapital.toLocaleString()}. Trading starts ${CFG.startDate} at 10:00 ET.`);
   }
-  try { Object.assign(Bot.brain.post, JSON.parse(fs.readFileSync(file('paper-brain.json'), 'utf8'))); } catch { /* fresh brain */ }
+  try { Object.assign(Bot.brain.post, readJson(file('paper-brain.json'), { backup: true }) || {}); } catch (e) { console.error(`[paper] ${e.message} The bot starts with an empty memory.`); }
 }
 function save() {
-  fs.writeFileSync(file('paper-account.json'), JSON.stringify(state));
-  fs.writeFileSync(file('paper-brain.json'), JSON.stringify(Bot.brain.post));
+  writeJson(file('paper-account.json'), state, { backup: true });
+  writeJson(file('paper-brain.json'), Bot.brain.post, { backup: true });
 }
 function log(msg) {
   state.log.unshift({ t: Date.now(), msg });
@@ -80,6 +84,10 @@ function legMid(mkt, l) {
   if (o && o.mid > 0) return o.mid;
   return l.type === 'C' ? Math.max(mkt.spot - l.k, 0) : Math.max(l.k - mkt.spot, 0); // expired / missing: intrinsic
 }
+// A live leg that the feed left out has no price: its intrinsic value would look like a huge loss or gain.
+const book = (mkt, l) => { const x = mkt.byExp.get(l.exp); return x && (l.type === 'C' ? x.calls : x.puts).get(l.k); };
+const priced = (mkt, legs) => legs.every((l) => l.type === 'S' || expiryMs(l.exp) <= Date.now() || book(mkt, l));
+const offered = (mkt, legs) => legs.every((l) => l.type === 'S' || book(mkt, l)?.ask > 0);
 const sgn = (l) => (l.action === 'buy' ? 1 : -1);
 const mult = (l) => (l.type === 'S' ? 1 : 100);
 const contractsPerLot = (legs) => legs.reduce((a, l) => a + (l.type === 'S' ? 0 : l.qty), 0);
@@ -97,10 +105,11 @@ const openRisk = () => state.positions.reduce((a, p) => a + p.riskLot * p.lots, 
 async function context() {
   const raw = await ctx.getChain(CFG.symbol);
   const mkt = buildMarket(raw);
+  if (!(mkt.spot > 0) || !mkt.exps.length) throw new Error(`The ${CFG.symbol} chain came back empty`);
   const soft = (p) => p.catch(() => null);
   const [i5, d1, vx] = await Promise.all([soft(ctx.getCandles(CFG.symbol, '5m')), soft(ctx.getCandles(CFG.symbol, '1d')), soft(ctx.getCandles('^VIX', '1d'))]);
   const results = {};
-  for (const g of HZ) { const ex = groupExps(mkt, g, []); results[g] = ex.length ? computeLevels(mkt, ex) : null; }
+  for (const g of HZ) { const ex = groupExps(mkt, g, []); const r = ex.length ? computeLevels(mkt, ex) : null; results[g] = r?.total ? r : null; } // no open interest = unknown, not "positive gamma"
   const ip = i5 ? intradayProfile(i5.candles, i5.gmtoffset) : null;
   const rv5 = d1 ? realizedVol(d1.candles, 5) : null, rv20 = d1 ? realizedVol(d1.candles, 20) : null;
   const vix = vx ? vixStats(vx.candles, vx.gmtoffset) : null;
@@ -145,15 +154,17 @@ async function trainSession(c, date) {
     if (!lv) continue;
     await Bot.train(c.mkt, lv, h, CFG.train.episodes, { ...CFG.train, vwap: c.ip?.vwap }, 'managed', () => {});
   }
+  if (!HZ.some((h) => c.results[h])) return; // no open interest yet: try again at the next check
   state.trainedOn[date] = true;
   const r = (g) => (g ? (g.regime === 'positive' ? '+γ' : '−γ') : 'n/a');
   log(`Trained ${CFG.train.episodes.toLocaleString()} episodes per horizon on today's gamma setup. Index gamma (weekly): SPX ${r(c.idx.spx?.groups.weekly)} flip ${c.idx.spx?.groups.weekly?.flip?.toFixed(0) ?? '—'}${c.idx.es?.basis != null ? ` (ES basis ${c.idx.es.basis >= 0 ? '+' : ''}${c.idx.es.basis})` : ''}, QQQ ${r(c.idx.qqq?.groups.weekly)}.`);
 }
 
+const CREDIT_ONLY = new Set(['ic_walls', 'ic_em', 'ifly_p1', 'bps_pw', 'bcs_cw']); // pointless without a credit
 function openTrades(c, date, hm) {
   for (const h of HZ) {
     const key = `${date}|${h}`;
-    if (state.sessions[key] || hm > CFG.entryUntil[h]) continue;
+    if (state.sessions[key] || hm > CFG.entryUntil[h] - (960 - closeMin(date))) continue;
     // 0DTE signals on 15-minute-old quotes are mostly noise: intraday entries need real-time (Schwab) data.
     if (h === 'daily' && CFG.intradayNeedsRealtime && c.raw.delayed !== false) {
       state.sessions[key] = 'delayed-data';
@@ -171,20 +182,27 @@ function openTrades(c, date, hm) {
     // take the highest-ranked conviction trade that fits the risk budget
     const eq = equityNow();
     const budget = Math.min(CFG.riskPerTrade * eq, CFG.maxOpenRisk * eq - openRisk());
-    const sized = picked.list.map((x) => {
+    const quoted = picked.list.filter((x) => offered(c.mkt, x.legs));
+    if (!quoted.length) continue; // no live quotes at the moment: try again at the next check
+    const sized = quoted.map((x) => {
       const xl = x.legs.map(({ id, ...l }) => l);
       const xn = contractsPerLot(xl);
-      const xr = Math.max(x.risk, 1) + xn * CFG.feePerContract * 2;
-      return { choice: x, legs: xl, n: xn, riskLot: xr, lots: Math.min(CFG.maxLots, Math.floor(budget / xr)) };
-    });
+      const xr = Math.max(x.risk, 1) + slipPerLot(xl) + xn * CFG.feePerContract * 2; // worst case includes the entry slippage
+      const costLot = valueLot(c.mkt, xl) + slipPerLot(xl); // + debit paid / - credit received, after slippage
+      return { choice: x, legs: xl, n: xn, riskLot: xr, costLot, targetLot: Bot.targetProfit({ t: x.t, cost: costLot, st: x.st }), lots: Math.min(CFG.maxLots, Math.floor(budget / xr)) };
+    }).filter((z) => z.targetLot >= CFG.minTargetLot && !(CREDIT_ONLY.has(z.choice.t.id) && z.costLot >= 0));
+    if (!sized.length) {
+      state.sessions[key] = 'no-value';
+      log(`${HL[h]}: skipped — none of ${picked.list.length} conviction trade(s) had a target of $${CFG.minTargetLot}+ per lot (and a real credit, for credit spreads).`);
+      continue;
+    }
     const fit = sized.find((z) => z.lots >= 1);
     if (!fit) {
       state.sessions[key] = 'too-large';
       log(`${HL[h]}: skipped — none of ${sized.length} conviction trade(s) fit the $${budget.toFixed(0)} risk budget (smallest needs $${Math.min(...sized.map((z) => z.riskLot)).toFixed(0)} per lot).`);
       continue;
     }
-    const { choice, legs, n, riskLot, lots } = fit;
-    const costLot = valueLot(c.mkt, legs) + slipPerLot(legs); // + debit paid / - credit received, after slippage
+    const { choice, legs, n, riskLot, lots, costLot, targetLot } = fit;
     if (fit !== sized[0]) log(`${HL[h]}: top pick ${sized[0].choice.t.name} needs $${sized[0].riskLot.toFixed(0)} per lot (over the $${budget.toFixed(0)} budget); taking the next conviction trade that fits.`);
     const fees = lots * n * CFG.feePerContract;
     const pos = {
@@ -193,7 +211,7 @@ function openTrades(c, date, hm) {
       costLot, riskLot, maxProfitLot: choice.st.maxProfit, unlimitedUp: choice.st.unlimitedUp, entryFees: fees, ctxKey: choice.key,
       conf: choice.sc.conf.map((s) => s.name), conflicts: choice.sc.conflict.map((s) => s.name), learned: choice.learned,
       entry: choice.entry, bestPl: -fees, worstPl: -fees, // conditions at entry and the P/L range since, for the daily review
-      targetLot: Bot.targetProfit({ t: choice.t, cost: costLot, st: choice.st }), unrealized: -fees,
+      targetLot, unrealized: -fees,
     };
     state.positions.push(pos);
     state.sessions[key] = 'traded';
@@ -218,6 +236,8 @@ function closePos(p, valueExit, reason, extraFees, settlePx) {
 function manage(c, canExit = true) {
   for (const p of [...state.positions]) {
     if (p.expMs <= Date.now()) continue; // expired: only settle() may close it, at the expiration-day close
+    if (!priced(c.mkt, p.legs)) { if (!p.unpriced) log(`${HL[p.horizon]}: no quote for a leg of ${p.name}; keeping its last mark until the quotes return.`); p.unpriced = true; continue; }
+    delete p.unpriced;
     const val = valueLot(c.mkt, p.legs);
     const plLot = val - p.costLot;
     const feesLot = contractsPerLot(p.legs) * CFG.feePerContract * 2;
@@ -233,17 +253,21 @@ function manage(c, canExit = true) {
 }
 
 async function settle(c, date) {
-  const due = state.positions.filter((p) => p.expMs <= Date.now());
+  const due = state.positions.filter((p) => p.expMs + 5 * 60e3 <= Date.now()); // 5 minutes for the closing price to print
   if (!due.length) return;
   const closes = new Map((c.d1?.candles || []).map((k) => [new Date((k.time + (c.d1.gmtoffset || 0)) * 1000).toISOString().slice(0, 10), k.close]));
   for (const p of due) {
     const d = new Date(p.expMs).toISOString().slice(0, 10);
-    const px = closes.get(d) ?? (d === date ? c.mkt.spot : null); // official close first; live quotes move after hours
+    const px = closes.get(d) ?? (d === date ? c.mkt?.spot : null); // official close first; live quotes move after hours
     if (px == null) continue;
+    const live = p.legs.filter((l) => l.type === 'S' || expiryMs(l.exp) > Date.now()); // these need a price from the chain
+    if (live.length && (!c.mkt || !priced(c.mkt, live))) continue;
+    if (p.legs.some((l) => l.type !== 'S' && expiryMs(l.exp) > p.expMs && expiryMs(l.exp) <= Date.now() && !closes.has(l.exp))) continue;
     // expiring legs settle at intrinsic; any later-dated legs (diagonals) are closed at mids
     let val = 0, closingContracts = 0;
     for (const l of p.legs) {
-      if (l.type !== 'S' && expiryMs(l.exp) <= p.expMs) val += sgn(l) * l.qty * 100 * (l.type === 'C' ? Math.max(px - l.k, 0) : Math.max(l.k - px, 0));
+      const at = l.type === 'S' || expiryMs(l.exp) > Date.now() ? null : expiryMs(l.exp) <= p.expMs ? px : closes.get(l.exp); // a later leg that has also expired settles at its own close
+      if (at != null) val += sgn(l) * l.qty * 100 * (l.type === 'C' ? Math.max(at - l.k, 0) : Math.max(l.k - at, 0));
       else { val += sgn(l) * l.qty * mult(l) * legMid(c.mkt, l) - (l.type === 'S' ? 0 : CFG.slipPerLeg * 100 * l.qty); closingContracts += l.type === 'S' ? 0 : l.qty; }
     }
     closePos(p, val, `expiration @ ${px.toFixed(2)}`, p.lots * closingContracts * CFG.feePerContract, px);
@@ -262,23 +286,30 @@ export async function tick(force = false) {
   busy = true;
   lastRun = now;
   try {
-    const c = await context();
-    const tradingToday = String(c.mkt.quote.last_trade_time || '').startsWith(t.date);
+    const c = await context().catch(async (e) => {
+      // Option chain unavailable: expired positions can still settle from the daily close.
+      const n = state.closed.length;
+      if (state.positions.some((p) => p.expMs <= now)) await settle({ mkt: null, d1: await ctx.getCandles(CFG.symbol, '1d').catch(() => null) }, t.date);
+      if (state.closed.length !== n) state.equity.push({ t: now, equity: equityNow(), realized: state.realized });
+      throw e;
+    });
+    const close = closeMin(t.date), tradingToday = String(c.mkt.quote.last_trade_time || '').startsWith(t.date);
     state.lastCheck = { t: now, spot: c.mkt.spot, chainTs: c.raw.timestamp, tradingToday, source: c.raw.source || 'cboe', delayed: c.raw.delayed !== false };
     await settle(c, t.date); // expired positions first, so they free up risk and never get live-priced
     if (tradingToday || force) {
-      if (t.hm < 16 * 60 || force) {
+      if (t.hm < close || force) {
         if (!state.trainedOn[t.date]) await trainSession(c, t.date);
         manage(c);
         if (t.hm >= CFG.entryFrom || force) openTrades(c, t.date, force ? CFG.entryFrom : t.hm);
       }
-      if (t.hm >= 16 * 60 + 5) manage(c, false); // final marks at the close
+      if (t.hm >= close + 5) manage(c, false); // final marks at the close
     }
     state.equity.push({ t: now, equity: equityNow(), realized: state.realized });
     if (state.equity.length > 5000) state.equity.splice(0, state.equity.length - 5000);
     save();
   } catch (e) {
     log(`Check failed: ${e.message}`);
+    try { save(); } catch (x) { console.error(`[paper] Could not save: ${x.message}`); }
   } finally { busy = false; }
 }
 

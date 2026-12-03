@@ -44,6 +44,7 @@ async function loadAll(showBanner = true) {
       soft(loadCandles('^VIX', '1d')),
     ]);
     if (stale()) return;
+    if (A.mkt && A.mkt.symbol !== mkt.symbol) { lastTrades = []; $('tradeCards').innerHTML = ''; } // ideas belong to the ticker they were made on
     A.mkt = mkt;
     A.candles = candles;
     A.intraday = intraday; A.daily = daily; A.vixDaily = vixDaily;
@@ -57,8 +58,9 @@ async function loadAll(showBanner = true) {
     A.custom = new Set(keep.length ? keep : mkt.exps.filter((e) => dte(e) <= P.customDays));
     if (!A.custom.size) A.custom.add(mkt.exps[0]);
     hideBanner();
-    if (candles.error) banner(`Price candles unavailable (${candles.error}). Levels and options data still loaded.`, 'info');
     computeAll();
+    if (!GROUP_DEFS.some((g) => A.results[g.id])) banner(`The data feed has no open interest for ${mkt.symbol} right now (Schwab sends zeros for some expirations overnight), so gamma levels are hidden until it returns.`, 'info');
+    if (candles.error) banner(`Price candles unavailable (${candles.error}). Levels and options data still loaded.`, 'info');
     Memory.snapshot(mkt, A.results);
     A.memStats = daily ? Memory.levelStats(mkt.symbol, daily.candles, daily.gmtoffset) : null;
     await Promise.all([loadIndexGamma(), loadSource(), loadFlow()]);
@@ -96,6 +98,13 @@ function renderSourceBadge() {
   const sw = s?.schwab;
   if (s?.active === 'schwab') {
     const warn = sw.hoursLeft != null && sw.hoursLeft < 24;
+    if (sw.lastError) {
+      b.className = 'src-badge warn';
+      b.textContent = 'Schwab error · trying CBOE';
+      b.title = sw.lastError;
+      return;
+    }
+    b.title = '';
     b.className = `src-badge ${warn ? 'warn' : 'live'}`;
     b.textContent = warn ? `Real-time · sign-in ends in ${Math.max(0, sw.hoursLeft).toFixed(0)}h` : 'Real-time · Schwab';
     if (warn) banner(`Your Schwab sign-in expires in about ${Math.max(0, sw.hoursLeft).toFixed(0)} hours (Schwab requires signing in every 7 days). Use the Data button to sign in again; until then the app falls back to delayed CBOE data.`, 'info');
@@ -176,10 +185,12 @@ async function loadIndexGamma() {
   A.idx = { spx, es, qqq };
 }
 
+// No open interest means unknown gamma, not zero or "positive" gamma.
+const levelsFor = (exps) => { const r = exps.length ? computeLevels(A.mkt, exps) : null; return r?.total ? r : null; };
 function computeAll() {
   for (const g of GROUP_DEFS) {
     const exps = groupExps(A.mkt, g.id, [...A.custom].sort());
-    A.results[g.id] = exps.length ? computeLevels(A.mkt, exps) : null;
+    A.results[g.id] = levelsFor(exps);
   }
 }
 
@@ -212,7 +223,7 @@ function renderExpChips() {
 function customChanged() {
   P.customExps = [...A.custom];
   savePrefs();
-  A.results.custom = A.custom.size ? computeLevels(A.mkt, [...A.custom].sort()) : null;
+  A.results.custom = levelsFor([...A.custom].sort());
   renderExpChips();
   renderLevelsTab();
   setBuilderLevels(A.results);
@@ -415,7 +426,7 @@ function renderLevelsTable() {
 
 function renderProfile() {
   const r = focus();
-  if (!r) return;
+  if (!r) { if (A.charts.profile) { A.charts.profile.destroy(); A.charts.profile = null; } return; }
   const { prices, values } = r.profile;
   const data = prices.map((p, i) => ({ x: p, y: values[i] }));
   const xl = [{ v: r.spot, color: C.white, label: `Spot ${r.spot.toFixed(2)}`, width: 1.5 }];
@@ -568,7 +579,12 @@ function renderBot() {
   if (!A.mkt) return;
   renderBotLabels();
   const lv = botLevels();
-  if (!lv) return;
+  if (!lv) {
+    for (const id of ['signals', 'confTable', 'leaderTable', 'ivTable', 'ivVerdict', 'ctxKey']) $(id).innerHTML = '';
+    $('marketRead').innerHTML = `<p class="hint">No open interest for ${A.mkt.symbol} right now, so there is no gamma read. It returns when the data feed does.</p>`;
+    renderIndexGamma(); renderFlow(); renderIntraday(); renderMemory(); renderJournal();
+    return;
+  }
   const ctx = Bot.marketContext(lv, $('botHorizon').value);
   $('ctxKey').textContent = `context: ${ctx.key}`;
   $('leaderHint').textContent = `${Bot.HORIZONS.find((h) => h.id === ctx.horizon).label} horizon · current market context`;
@@ -935,7 +951,7 @@ function autoForward() {
     if (fwd[key] || !A.results[h.id]) continue;
     const idea = ideasFor(h.id, minConf(), true, 1)[0];
     if (idea) {
-      Bot.addPaperTrade({ ...idea, spotAtEntry: A.mkt.spot, extra: { auto: true, session, symbol: A.mkt.symbol, confCount: idea.sc.conf.length } });
+      Bot.addPaperTrade({ ...idea, spotAtEntry: A.mkt.spot, symbol: A.mkt.symbol, extra: { auto: true, session, confCount: idea.sc.conf.length } });
       fwd[key] = 'trade';
     } else fwd[key] = 'skip';
     changed = true;
@@ -1064,7 +1080,7 @@ function renderPaper() {
     Conviction = <b>${r.minConf}+ confluences</b>${r.gammaVeto ? ', <b>gamma veto</b> on' : ''}${r.maxConflicts < 99 ? `, ≤${r.maxConflicts} conflicts` : ''}; butterfly preference ${cfg.flyPref}.</p>
     <p>Sizing: max loss per trade ≤ <b>${fmt.pct(cfg.riskPerTrade, 0)}</b> of equity, all open risk ≤ <b>${fmt.pct(cfg.maxOpenRisk, 0)}</b>, at most ${cfg.maxOpen.daily} intraday / ${cfg.maxOpen.weekly} weekly / ${cfg.maxOpen.monthly} monthly open.</p>
     <p>Exits: profit target <b>${fmt.pct(cfg.exit.tp, 0)}</b> for spreads, <b>${fmt.pct(cfg.exit.flyTp, 0)}</b> for butterflies/flyagonals (after fees); stops at 2× credit or 50–60% of debit; otherwise settle at expiration.</p>
-    <p>Fills at chain mid ± $${cfg.slipPerLeg.toFixed(2)}/leg, $${cfg.feePerContract} per contract per side. Prices are 15-minute delayed, so real fills and stops would differ.</p>`;
+    <p>Fills at chain mid ± $${cfg.slipPerLeg.toFixed(2)}/leg, $${cfg.feePerContract} per contract per side. Skips trades with a profit target under $${cfg.minTargetLot} per lot, and credit spreads that pay no credit. Positions are checked every 2 minutes on real-time data (5 on delayed), so real fills and stops would differ.</p>`;
 }
 
 // ---------------- daily review ----------------
@@ -1084,7 +1100,7 @@ function renderReview() {
   $('rvBody').innerHTML = `<p><b>${m.type} day.</b> SPY ${m.close.toFixed(2)}, ${fmt.signed(m.move)} (${fmt.signed(m.sigma, 1)}σ) · range ${m.rangeSigma.toFixed(1)}σ · gap ${fmt.signed(m.gapSigma, 1)}σ${m.vix ? ` · VIX ${m.vixPrev.toFixed(1)} → ${m.vix.toFixed(1)}` : ''}.
     Account <b class="${r.account.pl >= 0 ? 'pos' : 'neg'}">${fmt.usd(r.account.pl)}</b> to ${fmt.usd(r.account.end)}.</p>
     ${list('What went right', r.right, 'pos')}${list('What went wrong', r.wrong, 'neg')}${r.notTraded.length ? list('Not traded', r.notTraded, '') : ''}
-    <p class="hint">Logged: ${r.data.checks} account checks, ${r.data.signalSlots} of 12 signal snapshots, ${r.data.flow} SPX flow snapshots${r.data.gamma == null ? '' : `, ${r.data.gamma} of 26 SPX gamma profiles`}.${r.late ? ' Written later from saved data.' : ''}</p>`;
+    <p class="hint">Logged: ${r.data.checks} account checks, ${r.data.signalSlots} of ${r.data.slots ?? 12} signal snapshots, ${r.data.flow} SPX flow snapshots${r.data.gamma == null ? '' : `, ${r.data.gamma} of ${r.data.gammaSlots ?? 26} SPX gamma profiles`}.${r.late ? ' Written later from saved data.' : ''}</p>`;
   if (r.trades.length) $('rvTrades').innerHTML = `<thead><tr><th>Trade</th><th>P/L</th><th>Price</th><th>Time</th><th>Vol / quotes</th><th>Costs</th><th>Root cause</th><th>Detail</th></tr></thead><tbody>${r.trades.map((t) => `<tr><td class="left">${t.name}</td>${num(t.pl)}${['price', 'time', 'vol', 'costs'].map((k) => num(t.parts[k])).join('')}<td class="left"><b>${t.cause}</b></td><td class="left hint" style="white-space:normal;min-width:260px">${t.notes.join(' ')}</td></tr>`).join('')}</tbody>`;
   if (r.signals.length) $('rvSignals').innerHTML = `<thead><tr><th>Signal that day</th><th>Call</th><th>Snapshots</th><th>Right</th><th>Avg move to close (SPX pts)</th></tr></thead><tbody>${r.signals.map((s) => `<tr><td class="left">${s.name}</td><td>${CHIP[s.thesis]}</td><td>${s.n}</td><td class="${s.right / s.n >= 0.5 ? 'pos' : 'neg'}">${s.right} (${fmt.pct(s.right / s.n, 0)})</td><td>${fmt.signed(s.pts, 1)}</td></tr>`).join('')}</tbody>`;
   const p = R.patterns;
@@ -1278,7 +1294,7 @@ function wire() {
     }
     if (p) {
       const tr = lastTrades[+p.dataset.paper];
-      Bot.addPaperTrade({ ...tr, spotAtEntry: A.mkt.spot });
+      Bot.addPaperTrade({ ...tr, symbol: A.mkt.symbol, spotAtEntry: A.mkt.spot });
       p.textContent = '✓ Added'; p.disabled = true;
       renderJournal();
     }

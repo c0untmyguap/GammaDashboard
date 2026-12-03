@@ -8,6 +8,7 @@
 // Schwab access tokens last 30 minutes (refreshed automatically); the sign-in itself lasts 7 days.
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeJson } from './safefile.mjs';
 
 const API = 'https://api.schwabapi.com';
 const REFRESH_LIFETIME_MS = 7 * 864e5;
@@ -24,7 +25,7 @@ export function createSchwab({ dir, appKey, appSecret, callback = 'https://127.0
   let tokens = null;
   let lastError = null, lastOk = null;
   try { tokens = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { tokens = null; }
-  const save = () => { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(file, JSON.stringify(tokens), { mode: 0o600 }); };
+  const save = () => { fs.mkdirSync(dir, { recursive: true }); writeJson(file, tokens, { mode: 0o600 }); };
   const configured = () => Boolean(appKey && appSecret);
   const refreshExpiresAt = () => (tokens ? tokens.refresh_issued_at + REFRESH_LIFETIME_MS : 0);
   const connected = () => configured() && Boolean(tokens?.refresh_token) && Date.now() < refreshExpiresAt();
@@ -34,6 +35,7 @@ export function createSchwab({ dir, appKey, appSecret, callback = 'https://127.0
       method: 'POST',
       headers: { Authorization: `Basic ${Buffer.from(`${appKey}:${appSecret}`).toString('base64')}`, 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams(body),
+      signal: AbortSignal.timeout(20e3),
     });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(`Schwab sign-in failed (${r.status}): ${j.error_description || j.error || 'unknown error'}`);
@@ -62,19 +64,25 @@ export function createSchwab({ dir, appKey, appSecret, callback = 'https://127.0
     return status();
   }
 
+  let refreshing = null; // callers that need a new access token at once share one refresh
   async function accessToken() {
     if (!connected()) throw new Error(tokens ? 'Schwab sign-in expired (7-day limit). Sign in again from the Data panel.' : 'Schwab is not connected.');
     if (Date.now() < tokens.expires_at - 60e3) return tokens.access_token;
-    const j = await tokenRequest({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
-    tokens = { ...tokens, access_token: j.access_token, refresh_token: j.refresh_token || tokens.refresh_token, expires_at: Date.now() + (j.expires_in || 1800) * 1000 };
-    save();
+    refreshing ||= (async () => {
+      const used = tokens.refresh_token, j = await tokenRequest({ grant_type: 'refresh_token', refresh_token: used });
+      if (tokens?.refresh_token !== used) return; // signed in again or disconnected meanwhile
+      tokens = { ...tokens, access_token: j.access_token, refresh_token: j.refresh_token || used, expires_at: Date.now() + (j.expires_in || 1800) * 1000 };
+      try { save(); } catch (e) { console.error(`Could not save the Schwab sign-in: ${e.message}`); }
+    })().finally(() => { refreshing = null; });
+    await refreshing;
+    if (!tokens) throw new Error('Schwab is not connected.');
     return tokens.access_token;
   }
 
   async function get(p, params) {
     const url = `${API}${p}?${new URLSearchParams(params)}`;
-    const r = await fetch(url, { headers: { Authorization: `Bearer ${await accessToken()}`, Accept: 'application/json' } });
-    if (r.status === 401) { tokens.expires_at = 0; } // force a refresh next time
+    const r = await fetch(url, { headers: { Authorization: `Bearer ${await accessToken()}`, Accept: 'application/json' }, signal: AbortSignal.timeout(45e3) });
+    if (r.status === 401 && tokens) { tokens.expires_at = 0; } // force a refresh next time
     if (!r.ok) {
       const t = await r.text().catch(() => '');
       throw new Error(`Schwab ${p} returned ${r.status}${t ? `: ${t.slice(0, 160)}` : ''}`);

@@ -6,13 +6,14 @@
 //   DATA_DIR/archive/YYYY-MM-DD/bars.json.gz           that day's 1-minute and 5-minute bars (SPY, SPX, QQQ, VIX, ES)
 //
 // Full chains run every 30 minutes from 10:00 to 15:30 ET, plus 15:45. A snapshot may be up to 14 minutes late (7 for a gamma
-// profile) and is skipped after that, so every file holds what was true at about its own time.
+// profile) and is skipped after that, so every file holds what was true at about its own time. Early-close days stop at 13:00.
 // A chain whose nearest expirations have no open interest is never saved (Schwab sends zeros overnight); it is retried.
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { buildMarket } from './public/js/data.js';
 import { computeLevels, groupExps } from './public/js/levels.js';
+import { closeMin } from './public/js/math.js';
 
 export const ARCHIVE_CFG = {
   chains: ['SPY', 'SPX', 'QQQ'],
@@ -20,7 +21,6 @@ export const ARCHIVE_CFG = {
   slots: [...Array.from({ length: 12 }, (_, i) => 600 + 30 * i), 945], // 10:00 to 15:30, and 15:45; minutes after midnight ET
   barsAt: 16 * 60 + 20,
   graceMin: 14,
-  closeAt: 16 * 60,
   gammaSlots: Array.from({ length: 26 }, (_, i) => 585 + 15 * i), // 9:45 to 16:00
   gammaGrace: 7,
   gammaRange: 0.12, // strikes within 12% of spot
@@ -126,9 +126,10 @@ export function startArchive({ dir, getChain, getCandles, getGamma }) {
     if (busy) return;
     const t = et();
     if (['Sat', 'Sun'].includes(t.dow) || t.hm < ARCHIVE_CFG.gammaSlots[0]) return;
-    const gSlot = ARCHIVE_CFG.gammaSlots.find((s) => t.hm >= s && t.hm <= s + ARCHIVE_CFG.gammaGrace
+    const close = closeMin(t.date);
+    const gSlot = ARCHIVE_CFG.gammaSlots.find((s) => s <= close && t.hm >= s && t.hm <= s + ARCHIVE_CFG.gammaGrace
       && ARCHIVE_CFG.chains.some((sym) => !fs.existsSync(path.join(dayDir(t.date), `${sym}-gamma-${hhmm(s)}.json.gz`))));
-    const due = ARCHIVE_CFG.slots.filter((s) => t.hm >= s && t.hm <= Math.min(s + ARCHIVE_CFG.graceMin, ARCHIVE_CFG.closeAt)
+    const due = ARCHIVE_CFG.slots.filter((s) => t.hm >= s && t.hm <= Math.min(s + ARCHIVE_CFG.graceMin, close)
       && ARCHIVE_CFG.chains.some((sym) => !fs.existsSync(path.join(dayDir(t.date), `${sym}-${hhmm(s)}.json.gz`))));
     const barsDue = t.hm >= ARCHIVE_CFG.barsAt && t.hm <= 23 * 60 && !fs.existsSync(path.join(dayDir(t.date), 'bars.json.gz'));
     if (!due.length && !barsDue && gSlot == null) return;
