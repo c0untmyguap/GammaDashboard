@@ -92,6 +92,16 @@ NYSE advance-decline ($ADD) was tested on 179 sessions (Mar-Dec 2026) and left o
 
 Averages are over snapshots and the t-stat groups them by session. (Averaging per session first is biased against any trend signal, even on a random walk.) A row says "Holds up" only with 20+ independent sessions, a t-stat that clears a bar rising with the number of combinations tested, and an edge in both halves of the period. Treat even those as candidates until later sessions confirm them. The ranking does not change the bot's trades. Data: `/api/rank?src=history|live&win=close|gap|week&min=10`.
 
+## Bounce test
+`bounce.mjs` asks what SPY does when it comes back to a level. A touch counts once price has been at least 0.15 sigma away; from the close of the 5-minute bar that touches, it scores which comes first: 0.25 sigma away from the level (bounce) or through it (break). It ranks every level (session VWAP, 2D AVWAP, prior day high/low/close, opening range, today's open), every signal agreeing with the bounce, and every combination up to 6. A random walk scores 50%; shifted placebo levels are shown as a second check. "Bounces" or "Breaks" needs 20+ sessions, a t-stat that clears a bar for the number of combinations tested, and the same result in both halves.
+- **Price levels**: about 180 sessions of Schwab 5-minute bars (about 60 days from Yahoo when not signed in).
+- **With SPX gamma levels**: call wall, put wall, flip, AG, NG and power strike from the 3-minute flow log, in SPY prices, plus the logged gamma signals. Builds up from each live session.
+
+Results through Dec 2, 2026 (167 sessions, 3,986 combinations): nothing proven. Session VWAP bounced 40% of the time (356 touches, t -3.6) and 2D AVWAP 57% (174 touches, t 2.2). Data: `/api/bounce?src=history|live&min=20`.
+
+## Keeping it running
+`node keep-alive.mjs` starts the server when nothing answers on the port and restarts it if it stops or hangs. If you started the server by hand it only watches, then takes over when that one stops. `npm run restart` restarts the server it runs; `node keep-alive.mjs stop` stops both. Log: `DATA_DIR/server.log`. To start it when you sign in to Windows, put a shortcut to it in the Startup folder (`shell:startup`); delete the shortcut to turn that off. The computer still has to be awake.
+
 ## Daily review
 `review.mjs` writes `DATA_DIR/reviews/YYYY-MM-DD.json` at 16:30 ET each trading day: the kind of day it was, account P/L, what went right and wrong, why trades were skipped, how each logged signal did, and a root cause for every closed trade. A trade's result is split into price, time, volatility/quotes and costs by re-pricing its legs at their entry volatility, so the split is an estimate. Sessions missed while the server was off are filled in later and flagged. See the Paper Account tab, or `/api/reviews`.
 

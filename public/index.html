@@ -308,6 +308,18 @@
       <p class="hint" id="rkNote"></p>
     </section>
 
+    <section class="card">
+      <div class="card-head wrap"><h2>Bounce test <span class="hint">when SPY comes back to a level, does it bounce or break? · levels, signals and combinations · SPX points</span></h2><span class="hint" id="bnHint"></span></div>
+      <div class="rk-bar">
+        <select id="bnSrc" class="sel sm" title="Data set"><option value="history">Price levels (Schwab history)</option><option value="live">With SPX gamma levels (flow log)</option></select>
+        <select id="bnWay" class="sel sm" title="Order"><option value="1">Best bounces first</option><option value="-1">Most likely to break first</option></select>
+        <select id="bnHas" class="sel sm" title="Only rows with this level"></select>
+        <select id="bnSize" class="sel sm" title="How many conditions together"><option value="0">Singles and combos</option><option value="1" selected>Singles only</option><option value="2">2 together</option><option value="3">3 together</option><option value="4">4 together</option><option value="5">5 together</option><option value="6">6 together</option></select>
+      </div>
+      <div class="table-wrap"><table class="tbl num" id="bnTable"></table></div>
+      <p class="hint" id="bnNote"></p>
+    </section>
+
     <section class="grid-2">
       <div class="card">
         <div class="card-head"><h2>IV &amp; pricing</h2><span class="hint">is premium rich or cheap?</span></div>

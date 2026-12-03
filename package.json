@@ -5,7 +5,9 @@
   "description": "Options gamma levels, an OptionStrat-style strategy builder, and a gamma-aware AI paper-trading bot",
   "type": "module",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "keep-alive": "node keep-alive.mjs",
+    "restart": "node keep-alive.mjs restart"
   },
   "engines": {
     "node": ">=20"

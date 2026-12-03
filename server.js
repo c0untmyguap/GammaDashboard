@@ -24,6 +24,7 @@ import { startArchive } from './archive.mjs';
 import { startFlow } from './flow.mjs';
 import { startRanker } from './ranker.mjs';
 import { startReview } from './review.mjs';
+import { startBounce } from './bounce.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 try { if (fs.existsSync(path.join(ROOT, '.env'))) process.loadEnvFile(path.join(ROOT, '.env')); } catch (e) { console.error('Could not read .env:', e.message); }
@@ -137,7 +138,7 @@ async function getGamma(sym) {
   });
 }
 
-const INTERVALS = { '1m': ['1m', '1d'], '5m': ['5m', '5d'], '15m': ['15m', '1mo'], '15m60': ['15m', '60d'], '1h': ['60m', '3mo'], '1d': ['1d', '1y'] };
+const INTERVALS = { '1m': ['1m', '1d'], '5m': ['5m', '5d'], '15m': ['15m', '1mo'], '15m60': ['15m', '60d'], '5m60': ['5m', '60d'], '1h': ['60m', '3mo'], '1d': ['1d', '1y'] };
 async function getCandles(sym, tf) {
   const [interval, range] = INTERVALS[tf] || INTERVALS['5m'];
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(YAHOO[sym] || sym)}?interval=${interval}&range=${range}&includePrePost=false`;
@@ -204,6 +205,10 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/schwab/disconnect' && req.method === 'POST') { cache.clear(); return sendJson(res, 200, schwab.disconnect()); }
     if (url.pathname === '/api/archive') return sendJson(res, 200, archive ? archive.status() : { off: true });
     if (url.pathname === '/api/flow') return sendJson(res, 200, flow.status());
+    if (url.pathname === '/api/bounce') {
+      const src = url.searchParams.get('src') === 'live' ? 'live' : 'history', min = url.searchParams.get('min') || undefined;
+      return sendJson(res, 200, await cached(`bounce:${src}:${min}`, 30 * 60_000, () => bounce.report({ src, min })));
+    }
     if (url.pathname === '/api/rank') {
       const q = Object.fromEntries(['src', 'win', 'min'].map((k) => [k, url.searchParams.get(k) || undefined]));
       return sendJson(res, 200, await cached(`rank:${q.src}:${q.win}:${q.min}`, 10 * 60_000, () => ranker.report(q)));
@@ -252,8 +257,9 @@ const archive = process.env.ARCHIVE === 'off' ? null : startArchive({ dir: DATA_
 
 // Confluence ranker: compares the move each signal combination expected with what SPY did.
 // Logging live signals needs the paper trader's market context, so it starts with the trader below.
-const getHistory = async (s) => { if (!useSchwab()) throw new Error('Schwab not connected'); return cached(`history:${s}`, 60 * 60_000, () => schwab.bars(s)); };
+const getHistory = async (s, minutes = 15) => { if (!useSchwab()) throw new Error('Schwab not connected'); return cached(`history:${s}:${minutes}`, 60 * 60_000, () => schwab.bars(s, { minutes })); };
 let ranker = startRanker({ dir: DATA_DIR, getCandles: cachedCandles, getHistory });
+const bounce = startBounce({ getCandles: cachedCandles, getHistory, getFlowDays: flow.days, getLog: () => ranker.log() });
 let review = null; // daily session review, needs the paper account
 
 // Paper trader: runs the bot on a fake $10,000 account while this server is running.

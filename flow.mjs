@@ -66,5 +66,5 @@ export function startFlow({ dir, getChain, record = true }) {
 
   analyze();
   if (record) { setInterval(tick, 20e3); tick(); }
-  return { status, tick };
+  return { status, tick, days: () => [...days].sort(([a], [b]) => (a < b ? -1 : 1)).map(([date, snaps]) => ({ date, snaps })) };
 }

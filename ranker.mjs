@@ -22,7 +22,7 @@ export const RANK = { minVote: 0.5, maxSize: 6, proofN: 20, top: 60 };
 // t needed to stay under a 5% chance of even one lucky winner among n tries (normal tail approximation): about 3.1 for 50, 4.1 for 2,400
 export const proofT = (n) => { const a = 2 * Math.log(Math.max(n, 2) / 0.05); return Math.max(2, Math.sqrt(a - Math.log(a) - Math.log(2 * Math.PI))); };
 // Few sessions make extreme t-stats more common: normal -> Student t quantile (second-order expansion), so 3.6 becomes about 4.4 at 20 sessions.
-const fewer = (z, n) => { const v = Math.max(4, n - 1); return z + (z ** 3 + z) / (4 * v) + (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * v * v); };
+export const fewer = (z, n) => { const v = Math.max(4, n - 1); return z + (z ** 3 + z) / (4 * v) + (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * v * v); };
 export const HISTORY_SIGS = ['vwap', 'avwap', 'vtrend', 'character', 'ivrv', 'vix', 'orb', 'pday', 'gap', 'vixday', 'rsi'];
 const THESES = { bull: { exp: 0.8, v: (z) => z }, bear: { exp: 0.8, v: (z) => -z }, range: { exp: -0.4, v: (z) => -Math.abs(z) }, move: { exp: 1.2, v: (z) => Math.abs(z) } };
 const WINDOWS = { close: { h: 'daily', overlap: 1 }, gap: { h: 'daily', overlap: 1 }, week: { h: 'weekly', overlap: 5 } };
@@ -121,24 +121,24 @@ export function rank(rows, win, daily, { min = 10, names = {} } = {}) {
 }
 
 // ---------- history from price bars ----------
-export function replayRows(bars, daily, vix, vixBars = null) {
-  const off = bars.gmtoffset || 0, cs = bars.candles, ss = sessions(cs, off), dOff = daily.gmtoffset || 0;
+// Walks past sessions bar by bar (15- or 5-minute). Every reading uses only what was known at that bar's close.
+export function replayer(bars, daily, vix, vixBars = null) {
+  const off = bars.gmtoffset || 0, cs = bars.candles, ss = sessions(cs, off), dOff = daily.gmtoffset || 0, barSec = cs[1].time - cs[0].time;
   const dIdx = new Map(daily.candles.map((c, i) => [dkey(c.time, dOff), i]));
-  const vb = new Map((vixBars?.candles || []).map((c) => [c.time, c.close]));
-  const names = {}, rows = [];
+  const vb = new Map((vixBars?.candles || []).map((c) => [c.time, c.close])), days = [];
   for (let i = 5; i < ss.length; i++) {
     const { date, start, end } = ss[i], di = dIdx.get(date);
-    if (di == null || di < 29 || end - start < 20) continue; // also skips early closes and unfinished sessions
+    if (di == null || di < 29 || (end - start) * barSec < 18000) continue; // also skips early closes and unfinished sessions
     const vixUpTo = vix.candles.filter((c) => dkey(c.time, vix.gmtoffset || 0) < date); // prior closes only
     const past = daily.candles.slice(0, di), iv = vixUpTo.at(-1)?.close / 100;
     if (!(iv > 0) || vixUpTo.length < 21) continue;
     const rsiD = rsi(past.map((c) => c.close)), vs = vixStats(vixUpTo), rv5 = realizedVol(past, 5), rv20 = realizedVol(past, 20);
-    for (let b = start + 1; b <= end; b += 2) { // every half hour from 10:00, at the close of the bar
-      const t = (cs[b].time + 900) * 1000;
-      if (et(t).hm > 945) break;
-      const S = cs[b].close, ip = intradayProfile(cs.slice(ss[i - 5].start, b + 1), off);
+    const y = cs.slice(ss[i - 1].start, ss[i - 1].end + 1), vol = (c) => c.volume || 1;
+    const prev = { high: Math.max(...y.map((c) => c.high)), low: Math.min(...y.map((c) => c.low)), close: y.at(-1).close, pv: y.reduce((q, c) => q + ((c.high + c.low + c.close) / 3) * vol(c), 0), vol: y.reduce((q, c) => q + vol(c), 0) };
+    const signalsAt = (b) => {
+      const t = (cs[b].time + barSec) * 1000, S = cs[b].close, ip = intradayProfile(cs.slice(ss[i - 5].start, b + 1), off);
       const v = vb.get(cs[b].time), vixNow = vs && { ...vs, chg: v ? v / vixUpTo.at(-1).close - 1 : null, day: date };
-      const sig = {};
+      const sig = {}, names = {};
       for (const h of ['daily', 'weekly']) {
         const rv = h === 'daily' ? (ip?.rvIntraday || rv5) : (rv5 + rv20) / 2;
         const lv = { levels: {}, regime: 'positive', flip: null }; // gamma votes from this stub are thrown away below
@@ -147,7 +147,21 @@ export function replayRows(bars, daily, vix, vixBars = null) {
         for (const s of keep) names[s.id] = s.name;
         sig[h] = pack(keep);
       }
-      rows.push({ date, t, S, iv: { daily: iv, weekly: iv }, sig });
+      return { t, S, sig, names };
+    };
+    days.push({ date, start, end, iv, prev, signalsAt });
+  }
+  return { candles: cs, barSec, days };
+}
+
+export function replayRows(bars, daily, vix, vixBars = null) {
+  const rep = replayer(bars, daily, vix, vixBars), names = {}, rows = [];
+  for (const d of rep.days) {
+    for (let b = d.start + 1800 / rep.barSec - 1; b <= d.end; b += 1800 / rep.barSec) { // every half hour from 10:00, at the close of the bar
+      if (et((rep.candles[b].time + rep.barSec) * 1000).hm > 945) break;
+      const { t, S, sig, names: n } = d.signalsAt(b);
+      Object.assign(names, n);
+      rows.push({ date: d.date, t, S, iv: { daily: d.iv, weekly: d.iv }, sig });
     }
   }
   return { rows, names };

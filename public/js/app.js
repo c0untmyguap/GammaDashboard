@@ -63,6 +63,7 @@ async function loadAll(showBanner = true) {
     A.memStats = daily ? Memory.levelStats(mkt.symbol, daily.candles, daily.gmtoffset) : null;
     await Promise.all([loadIndexGamma(), loadSource(), loadFlow()]);
     loadRank();
+    loadBounce();
     if (stale()) return;
     if (P.groupsOn.spx === undefined) P.groupsOn.spx = true;
     renderToggles();
@@ -511,6 +512,33 @@ function renderRank() {
   $('rkTable').innerHTML = T.base ? `<thead><tr><th>#</th><th class="left">Signals agreeing</th><th>Sessions</th><th>Expected</th><th>Actual</th><th>Avg deviation</th><th>Right</th><th>Status</th></tr></thead><tbody>${row('', '<b>Any time (bar to beat)</b>', T.base, '', '')}${rows.map((x, i) => row(i + 1, x.names.join(' + '), x, ...TAG[x.status])).join('')}${rows.length ? '' : '<tr><td colspan="8" class="hint">No combination has enough sessions yet.</td></tr>'}</tbody>` : `<tbody><tr><td class="hint">No finished results yet. ${R.live.msg}</td></tr></tbody>`;
   $('rkHint').textContent = `${R.sessions} sessions${R.from ? ` (${R.from} to ${R.to})` : ''} · live log: ${R.live.sessions} sessions`;
   $('rkNote').textContent = T.base ? `${R.tested} combinations tested across the four theses, so some look good by luck. "Holds up" needs ${R.proofN}+ independent sessions, a gap over "any time" too large for luck given how many were tested (t of ${R.needT.toFixed(1)}+), and an edge in both the earlier and later half. Expected = the average move size implied volatility priced in (half of that for range, one and a half times for big move). The ranking is for review and does not change the bot's trades.` : '';
+}
+
+// Bounce test (server-computed): what price did after coming back to a level.
+let bnSeq = 0;
+async function loadBounce() {
+  const id = ++bnSeq;
+  $('bnHint').textContent = 'testing…';
+  const r = await fetch(`/api/bounce?src=${$('bnSrc').value}`).then((x) => (x.ok ? x.json() : null)).catch(() => null);
+  if (id !== bnSeq) return;
+  A.bounce = r;
+  const lv = (r?.list || []).filter((x) => x.ids.length === 1 && x.ids[0].startsWith('lv:')), cur = $('bnHas').value;
+  $('bnHas').innerHTML = `<option value="">Any level</option>${lv.map((x) => `<option value="${x.ids[0]}">${x.names[0].slice(2)}</option>`).join('')}`;
+  if (lv.some((x) => x.ids[0] === cur)) $('bnHas').value = cur;
+  renderBounce();
+}
+
+function renderBounce() {
+  const R = A.bounce;
+  $('bnNote').textContent = '';
+  if (!R?.base) { $('bnTable').innerHTML = `<tbody><tr><td class="hint">${R ? 'No touches logged yet.' : 'Bounce test unavailable. Restart the server to turn it on.'}</td></tr></tbody>`; $('bnHint').textContent = ''; return; }
+  const way = +$('bnWay').value, size = +$('bnSize').value, has = $('bnHas').value;
+  const rows = R.list.filter((x) => (!size || x.ids.length === size) && (!has || x.ids.includes(has))).sort((a, b) => way * (b.t - a.t)).slice(0, 25);
+  const TAG = { bounce: ['Bounces', 'pos'], break: ['Breaks', 'neg'], weak: ['Unproven', ''], few: ['Too few sessions', 'hint'] };
+  const row = (name, x, [tag, cls] = ['', '']) => `<tr><td class="left">${name}</td><td>${x.n}</td><td>${x.touches}</td><td>${fmt.pct(x.right, 0)}</td><td class="${x.pts >= 0 ? 'pos' : 'neg'}">${fmt.signed(x.pts, 1)}</td><td>${fmt.signed(x.t, 1)}</td><td class="${cls}">${tag}</td></tr>`;
+  $('bnTable').innerHTML = `<thead><tr><th>Level touched / signals agreeing</th><th>Sessions</th><th>Touches</th><th>Bounced</th><th>Avg result</th><th>t</th><th>Status</th></tr></thead><tbody>${row('<b>Any level touched</b>', R.base)}${R.placebo ? row('<b>Placebo levels (no meaning)</b>', R.placebo) : ''}${rows.map((x) => row(x.names.join(' + '), x, TAG[x.status])).join('')}${rows.length ? '' : '<tr><td colspan="7" class="hint">No combination has enough sessions.</td></tr>'}</tbody>`;
+  $('bnHint').textContent = `${R.sessions} sessions (${R.from} to ${R.to}) · ${R.proven} proven`;
+  $('bnNote').textContent = `Bounced = price moved ${R.cfg.step}σ (about ${R.base.step.toFixed(0)} SPX points) away from the level before moving that far through it, starting from the close of the 5-minute bar that touched it. A coin flip is 50%. ${R.tested.toLocaleString()} combinations were tested, so "Bounces" or "Breaks" needs a t of about ${R.needT.toFixed(1)} or more (higher with few sessions) and the same result in both halves. Before trading costs. Does not change the bot's trades.`;
 }
 
 // Everything the confluence engine needs for one horizon.
@@ -1164,6 +1192,8 @@ function wire() {
   ['botEpisodes', 'rvPos', 'rvNeg', 'pinStr', 'regRel'].forEach((id) => ($(id).oninput = renderBotLabels));
   $('botHorizon').onchange = renderBot;
   $('rvDay').onchange = renderReview;
+  $('bnSrc').onchange = loadBounce;
+  for (const id of ['bnWay', 'bnHas', 'bnSize']) $(id).onchange = renderBounce;
   for (const id of ['rkSrc', 'rkWin', 'rkMin']) $(id).onchange = loadRank;
   for (const id of ['rkThesis', 'rkSize']) $(id).onchange = renderRank;
   $('botRank').onchange = () => { renderBot(); if (lastTrades.length) $('genBtn').click(); };
