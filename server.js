@@ -27,6 +27,7 @@ import { startRanker } from './ranker.mjs';
 import { startReview } from './review.mjs';
 import { startBounce } from './bounce.mjs';
 import { makeQuant } from './quant.mjs';
+import { startQuantCompare } from './quantcompare.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 try { if (fs.existsSync(path.join(ROOT, '.env'))) process.loadEnvFile(path.join(ROOT, '.env')); } catch (e) { console.error('Could not read .env:', e.message); }
@@ -226,6 +227,7 @@ async function handle(req, res) {
     if (url.pathname === '/api/schwab/disconnect' && req.method === 'POST') { cache.clear(); return sendJson(res, 200, schwab.disconnect()); }
     if (url.pathname === '/api/archive') return sendJson(res, 200, archive ? archive.status() : { off: true });
     if (url.pathname === '/api/flow') return sendJson(res, 200, flow.status());
+    if (url.pathname === '/api/quant-compare') return sendJson(res, quantCompare ? 200 : 503, quantCompare ? quantCompare.status() : { off: true });
     if (url.pathname === '/api/bounce') {
       const src = url.searchParams.get('src') === 'live' ? 'live' : 'history', min = url.searchParams.get('min') || undefined;
       return sendJson(res, 200, await cached(`bounce:${src}:${min}`, 30 * 60_000, () => bounce.report({ src, min })));
@@ -272,6 +274,8 @@ const server = http.createServer(handle);
 
 // Quant Levels expected-move zone (open ± the 0DTE straddle priced at the previous close).
 const getQuant = makeQuant({ dir: DATA_DIR, getGamma });
+// Compares Quant Levels built at the previous close, pre-market and at the open (scored after each close).
+const quantCompare = process.env.ARCHIVE === 'off' ? null : startQuantCompare({ dir: DATA_DIR, getChain: getCachedChain, getQuant });
 
 // SPX flow: P/C divergence, AG/NG shifts and power strike, scored on what price did next.
 const flow = startFlow({ dir: DATA_DIR, getChain: getCachedChain, record: process.env.FLOW !== 'off' });

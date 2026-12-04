@@ -309,7 +309,7 @@ function gammaWatch(env) {
 
 // Quant Levels (a thinkorswim script, reverse-engineered in quant.mjs): AG / P1 / N1 of the next expiration, and
 // today's open ± the 0DTE straddle. Both are watch-only until the ranker shows they hold up.
-function quantSignals(env) {
+export function quantSignals(env) {
   const { S, ip, all, quant, sm } = env, D = ['daily'];
   const side = (d, v) => (d > 0 ? { bull: v, bear: -v } : { bear: v, bull: -v });
   const z = sig('emzone', 'Open ± 0DTE move', D);
