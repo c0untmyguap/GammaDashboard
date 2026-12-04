@@ -79,9 +79,38 @@ export function createSchwab({ dir, appKey, appSecret, callback = 'https://127.0
     return tokens.access_token;
   }
 
+  // Schwab answers bursts with 429 (too many requests) even well under its per-minute limit, so requests go out
+  // at most PACE.slots at a time and PACE.gapMs apart, and a 429 is retried after a pause before anyone falls back.
+  const PACE = { slots: 2, gapMs: 250, waits: [2e3, 5e3, 12e3] };
+  let busy = 0, nextAt = 0;
+  const queue = [];
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  function pump() {
+    while (busy < PACE.slots && queue.length) {
+      busy++;
+      const start = queue.shift(), at = Math.max(Date.now(), nextAt);
+      nextAt = at + PACE.gapMs;
+      setTimeout(start, at - Date.now());
+    }
+  }
+  function paced(fn) {
+    return new Promise((resolve, reject) => {
+      queue.push(() => fn().then(resolve, reject).finally(() => { busy--; pump(); }));
+      pump();
+    });
+  }
+
   async function get(p, params) {
     const url = `${API}${p}?${new URLSearchParams(params)}`;
-    const r = await fetch(url, { headers: { Authorization: `Bearer ${await accessToken()}`, Accept: 'application/json' }, signal: AbortSignal.timeout(45e3) });
+    let r;
+    for (let i = 0; ; i++) {
+      const token = await accessToken();
+      r = await paced(() => fetch(url, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }, signal: AbortSignal.timeout(45e3) }));
+      if (r.status !== 429 || i >= PACE.waits.length) break;
+      await r.body?.cancel().catch(() => {});
+      const after = Number(r.headers.get('retry-after'));
+      await sleep(Number.isFinite(after) && after > 0 ? Math.min(after * 1e3, 30e3) : PACE.waits[i]);
+    }
     if (r.status === 401 && tokens) { tokens.expires_at = 0; } // force a refresh next time
     if (!r.ok) {
       const t = await r.text().catch(() => '');
