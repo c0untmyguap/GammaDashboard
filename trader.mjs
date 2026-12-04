@@ -110,7 +110,9 @@ async function context() {
   const [i5, d1, vx] = await Promise.all([soft(ctx.getCandles(CFG.symbol, '5m')), soft(ctx.getCandles(CFG.symbol, '1d')), soft(ctx.getCandles('^VIX', '1d'))]);
   const results = {};
   for (const g of HZ) { const ex = groupExps(mkt, g, []); const r = ex.length ? computeLevels(mkt, ex) : null; results[g] = r?.total ? r : null; } // no open interest = unknown, not "positive gamma"
+  { const ex = groupExps(mkt, 'next', []); const r = ex.length ? computeLevels(mkt, ex) : null; results.next = r?.total ? r : null; } // Quant Levels set (watch-only signal)
   const ip = i5 ? intradayProfile(i5.candles, i5.gmtoffset) : null;
+  const quant = ip && ctx.getQuant ? await soft(ctx.getQuant(CFG.symbol, ip.sessionDate)) : null;
   const rv5 = d1 ? realizedVol(d1.candles, 5) : null, rv20 = d1 ? realizedVol(d1.candles, 20) : null;
   const vix = vx ? vixStats(vx.candles, vx.gmtoffset) : null;
   const rsiD = d1 ? rsi(d1.candles.map((c) => c.close)) : null;
@@ -124,7 +126,7 @@ async function context() {
     const iv = ivProfile(mkt, exp);
     const rv = h === 'daily' ? (ip?.rvIntraday || rv5) : h === 'weekly' ? ((rv5 || 0) + (rv20 || 0)) / 2 || null : rv20;
     const sm = mkt.spot * iv.atm * Math.sqrt(Math.max(yearsTo(exp), 1 / 365));
-    return { S: mkt.spot, horizon: h, lv, all: results, ip, iv, rv, rsiD, vix, mem: null, sm, exp, idx, symbol: CFG.symbol, flow: ctx.getFlow?.() ?? null };
+    return { S: mkt.spot, horizon: h, lv, all: results, ip, iv, rv, rsiD, vix, mem: null, sm, exp, idx, symbol: CFG.symbol, flow: ctx.getFlow?.() ?? null, quant };
   };
   return { raw, mkt, results, ip, d1, env, idx };
 }
@@ -317,8 +319,8 @@ export function snapshot() {
   return { cfg: CFG, state, equity: equityNow(), openRisk: openRisk(), now: Date.now(), et: et() };
 }
 
-export function start({ getChain, getCandles, getGamma, getFlow, dir }) {
-  ctx = { getChain, getCandles, getGamma, getFlow, dir };
+export function start({ getChain, getCandles, getGamma, getFlow, getQuant, dir }) {
+  ctx = { getChain, getCandles, getGamma, getFlow, getQuant, dir };
   Object.assign(Bot.EXIT, CFG.exit);
   load();
   save();

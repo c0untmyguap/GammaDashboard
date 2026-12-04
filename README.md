@@ -93,6 +93,16 @@ NYSE advance-decline ($ADD) was tested on 179 sessions (Mar-Dec 2026) and left o
 
 Averages are over snapshots and the t-stat groups them by session. (Averaging per session first is biased against any trend signal, even on a random walk.) A row says "Holds up" only with 20+ independent sessions, a t-stat that clears a bar rising with the number of combinations tested, and an edge in both halves of the period. Treat even those as candidates until later sessions confirm them. The ranking does not change the bot's trades. Data: `/api/rank?src=history|live&win=close|gap|week&min=10`.
 
+## Quant levels
+The chart's **Quant levels** toggle rebuilds the levels of a third-party thinkorswim script ("Intraday Quant Levels") from our own chains. Checked against the script for Dec 3, 2026, all 15 SPX, SPY and QQQ levels matched exactly:
+- **MP**: max pain of the next expiration after today. **MP 0DTE**: max pain of today's expiration.
+- **AG**: strike with the most call plus put gamma of the next expiration. **P1 / N1**: most positive and most negative net gamma strikes of that expiration.
+- All are computed once from the previous session's last archived chain, as of when it was saved, so they stay fixed all day, as the script's do.
+- **±EM**: today's open ± the 0DTE ATM straddle at the previous close (the script prices it before the open; ours ran 4–13% higher). **±yEM** is the same for the day before; the script shades between the two.
+- /ES gets SPX levels plus the live ES–SPX basis (the script draws them unshifted).
+
+The script's `th_r`, `yrr` and `yrb` (labels and the inner edge of its shaded zone) could not be pinned down from one day. The **Next exp** expiration set and the **AG** level are also available live, like the other sets. The bot logs two watch-only signals from these, *Open ± 0DTE move* and *Next-exp gamma (Quant levels)*, which don't affect trades until the ranker shows they hold up. Data: `/api/quant?symbol=SPY&date=YYYY-MM-DD`.
+
 ## Bounce test
 `bounce.mjs` asks what SPY does when it comes back to a level. A touch counts once price has been at least 0.15 sigma away; from the close of the 5-minute bar that touches, it scores which comes first: 0.25 sigma away from the level (bounce) or through it (break). It ranks every level (session VWAP, 2D AVWAP, prior day high/low/close, opening range, today's open), every signal agreeing with the bounce, and every combination up to 6. A random walk scores 50%; shifted placebo levels are shown as a second check. "Bounces" or "Breaks" needs 20+ sessions, a t-stat that clears a bar for the number of combinations tested, and the same result in both halves.
 - **Price levels**: about 180 sessions of Schwab 5-minute bars (about 60 days from Yahoo when not signed in).

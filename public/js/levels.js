@@ -1,7 +1,7 @@
 // Gamma exposure (GEX) and key level computation.
 // Convention: dealers are assumed long calls / short puts sold by customers ->
 // call GEX counts positive, put GEX negative. GEX = gamma * OI * 100 * S^2 * 1%  (dollar gamma per 1% move).
-import { bsGamma, yearsTo, dte } from './math.js';
+import { bsGamma, yearsTo, dte, clock } from './math.js';
 
 export const LEVEL_DEFS = [
   { id: 'P1', label: 'P1', color: '#22c55e', desc: 'Strike with the most positive net gamma. Acts as a magnet / pin and strong support-resistance while gamma is positive.' },
@@ -10,6 +10,7 @@ export const LEVEL_DEFS = [
   { id: 'N1', label: 'N1', color: '#ef4444', desc: 'Strike with the most negative net gamma. Dealers hedge with the move here, so price can accelerate through it.' },
   { id: 'N2', label: 'N2', color: '#f87171', desc: '2nd most negative net gamma strike.' },
   { id: 'N3', label: 'N3', color: '#fca5a5', desc: '3rd most negative net gamma strike.' },
+  { id: 'AG', label: 'AG', color: '#8e44ad', desc: 'Absolute gamma: the strike with the most call plus put gamma, whatever the sign. Where hedging flows are largest; price often pins or reacts there.' },
   { id: 'CW', label: 'Call Wall', color: '#38bdf8', desc: 'Strike at or above spot with the largest call gamma. Often caps rallies.' },
   { id: 'PW', label: 'Put Wall', color: '#f59e0b', desc: 'Strike at or below spot with the largest put gamma. Often supports selloffs.' },
   { id: 'FLIP', label: 'Gamma Flip', color: '#e879f9', desc: 'Price where total dealer gamma crosses zero. Above: volatility dampened. Below: volatility amplified.' },
@@ -20,6 +21,7 @@ export const LEVEL_DEFS = [
 
 export const GROUP_DEFS = [
   { id: 'daily', label: 'Daily', style: 0, desc: 'Nearest expiration only (0DTE / next session)' },
+  { id: 'next', label: 'Next exp', style: 1, desc: 'The first expiration after today: the set the Quant Levels script uses for max pain, AG, P1 and N1, so the levels hold for the whole session' },
   { id: 'weekly', label: 'Weekly', style: 2, desc: 'All expirations in the next 7 days' },
   { id: 'monthly', label: 'Monthly', style: 3, desc: 'All expirations in the next 35 days' },
   { id: 'custom', label: 'Selected', style: 1, desc: 'The expirations you picked in the selector' },
@@ -29,6 +31,7 @@ export function groupExps(mkt, groupId, customExps) {
   const now = Date.now();
   switch (groupId) {
     case 'daily': return mkt.exps.slice(0, 1);
+    case 'next': { const today = new Date(clock()).toLocaleDateString('en-CA', { timeZone: 'America/New_York' }); return mkt.exps.filter((e) => e > today).slice(0, 1); }
     case 'weekly': return mkt.exps.filter((e) => dte(e, now) <= 7);
     case 'monthly': return mkt.exps.filter((e) => dte(e, now) <= 35);
     default: return customExps;
@@ -116,6 +119,8 @@ export function computeLevels(mkt, exps, spot = mkt.spot) {
   const lv = {};
   pos.slice(0, 3).forEach((r, i) => (lv[`P${i + 1}`] = { price: r.k, gex: r.net }));
   neg.slice(0, 3).forEach((r, i) => (lv[`N${i + 1}`] = { price: r.k, gex: r.net }));
+  const absMax = list.reduce((m, r) => (!m || r.abs > m.abs ? r : m), null);
+  if (absMax?.abs > 0) lv.AG = { price: absMax.k, gex: absMax.abs };
   if (callWall) lv.CW = { price: callWall.k, gex: callWall.cG };
   if (putWall) lv.PW = { price: putWall.k, gex: putWall.pG };
   if (flip) lv.FLIP = { price: flip, gex: 0 };

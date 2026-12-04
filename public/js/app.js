@@ -20,7 +20,7 @@ const defaults = {
   groupsOn: { daily: true, weekly: true, monthly: false, custom: true },
   levelsOn: { P1: true, N1: true, CW: true, PW: true, FLIP: true },
   gexGroup: 'custom', gexMode: 'net', strikeWin: 25,
-  ind: { vwap: true, avwap: true },
+  ind: { vwap: true, avwap: true, quant: true },
 };
 const P = (() => { try { return { ...defaults, ...JSON.parse(localStorage.getItem(PREFS_KEY)) }; } catch { return { ...defaults }; } })();
 const savePrefs = () => { try { localStorage.setItem(PREFS_KEY, JSON.stringify(P)); } catch { /* ignore */ } };
@@ -63,11 +63,12 @@ async function loadAll(showBanner = true) {
     if (candles.error) banner(`Price candles unavailable (${candles.error}). Levels and options data still loaded.`, 'info');
     Memory.snapshot(mkt, A.results);
     A.memStats = daily ? Memory.levelStats(mkt.symbol, daily.candles, daily.gmtoffset) : null;
-    await Promise.all([loadIndexGamma(), loadSource(), loadFlow()]);
+    await Promise.all([loadIndexGamma(), loadSource(), loadFlow(), loadQuant(mkt.symbol, A.ip?.sessionDate)]);
     loadRank();
     loadBounce();
     if (stale()) return;
     if (P.groupsOn.spx === undefined) P.groupsOn.spx = true;
+    if (P.ind.quant === undefined) P.ind.quant = true;
     renderToggles();
     renderQuote();
     renderExpChips();
@@ -267,7 +268,8 @@ function renderToggles() {
   if (A.mkt?.symbol === 'SPY') $('groupToggles').innerHTML += `<span class="tog ${P.groupsOn.spx ? 'on' : ''}" data-group="spx" data-tip="SPX gamma levels translated to SPY prices (follows the GEX panel's expiration set; weekly when 'Selected')"><i style="border-top-style:dotted;border-top-width:3px"></i>SPX</span>`;
   $('levelToggles').innerHTML = LEVEL_DEFS.map((d) => `<span class="tog ${P.levelsOn[d.id] ? 'on' : ''}" data-level="${d.id}" data-tip="${d.desc}"><span class="dot" style="background:${d.color}"></span>${d.label}</span>`).join('')
     + '<span class="tog" data-level="__all">All</span><span class="tog" data-level="__none">None</span>';
-  const IND = [['vwap', 'VWAP', '#fbbf24', 'Session VWAP (resets each day)'], ['avwap', '2D AVWAP', '#c084fc', 'VWAP anchored at the open of the previous session']];
+  const IND = [['vwap', 'VWAP', '#fbbf24', 'Session VWAP (resets each day)'], ['avwap', '2D AVWAP', '#c084fc', 'VWAP anchored at the open of the previous session'],
+    ['quant', 'Quant levels', '#8e44ad', "The thinkorswim Quant Levels set, rebuilt from our own chain: max pain, AG, P1 and N1 of the next expiration, today's 0DTE max pain, and today's open ± the 0DTE straddle (solid) and yesterday's (dotted)"]];
   $('indToggles').innerHTML = '<span class="hint">Indicators</span>' + IND.map(([id, name, col, tip]) => `<span class="tog ${P.ind[id] ? 'on' : ''}" data-ind="${id}" data-tip="${tip}"><span class="dot" style="background:${col}"></span>${name}</span>`).join('');
   $('gexGroup').innerHTML = GROUP_DEFS.map((g) => `<option value="${g.id}">${g.label} levels</option>`).join('');
   $('gexGroup').value = P.gexGroup;
@@ -344,8 +346,9 @@ function drawLevelLines() {
       axisLabelVisible: true, title: `${d.label} ${tags.join('·')}`,
     }));
   }
+  if (P.ind.quant) drawQuantLines();
   // SPX gamma levels translated into SPY prices (sparse dots), following the GEX panel's expiration set
-  const spx = A.idx?.spx, set = ['daily', 'weekly', 'monthly'].includes(P.gexGroup) ? P.gexGroup : 'weekly';
+  const spx = A.idx?.spx, set = ['daily', 'next', 'weekly', 'monthly'].includes(P.gexGroup) ? P.gexGroup : 'weekly';
   if (P.groupsOn.spx && spx && A.mkt.symbol === 'SPY' && spx.groups[set]) {
     const k = A.mkt.spot / spx.spot;
     for (const d of LEVEL_DEFS) {
@@ -354,6 +357,33 @@ function drawLevelLines() {
       A.lines.push(A.series.createPriceLine({ price: v * k, color: d.color, lineWidth: 1, lineStyle: 4, axisLabelVisible: true, title: `${d.label} SPX ${v.toFixed(0)}` }));
     }
   }
+}
+
+// Quant Levels set: fixed for the session from the previous close (server), else live from the next expiration.
+function quantSet() {
+  const q = A.quant;
+  if (q?.levels && q.date === A.ip?.sessionDate) return { ...q.levels, fixed: true };
+  const n = A.results.next, d = A.results.daily, today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+  if (!n) return null;
+  const L = (id) => n.levels[id]?.price ?? null;
+  return { next: n.exps[0], mp: L('MP'), ag: L('AG'), p1: L('P1'), n1: L('N1'), mp0: d?.exps[0] === today ? d.levels.MP?.price ?? null : null, fixed: false };
+}
+
+// Quant Levels overlay in the script's colors.
+function quantPoints() {
+  const Q = quantSet(), pts = [];
+  if (Q) for (const [k, title, color, style] of [['mp', 'MP', '#2980b9', 3], ['mp0', 'MP 0DTE', '#74aed6', 2], ['ag', 'AG', '#8e44ad', 0], ['p1', 'P1', '#27ae60', 0], ['n1', 'N1', '#e74c3c', 0]]) {
+    if (Q[k] != null) pts.push({ price: Q[k], title: `Q ${title}`, color, style, width: 2 });
+  }
+  const o = A.ip?.open, q = A.quant;
+  if (o && q?.date === A.ip.sessionDate && P.tf !== '1d') {
+    if (q.em) for (const s of [1, -1]) pts.push({ price: o + s * q.em, title: `Q ${s > 0 ? '+' : '−'}EM`, color: '#c8c8c8', style: 0, width: 1 });
+    if (q.prevEm) for (const s of [1, -1]) pts.push({ price: o + s * q.prevEm, title: `Q ${s > 0 ? '+' : '−'}yEM`, color: '#c8c8c8', style: 1, width: 1 });
+  }
+  return pts;
+}
+function drawQuantLines() {
+  for (const p of quantPoints()) A.lines.push(A.series.createPriceLine({ price: p.price, color: p.color, lineWidth: p.width, lineStyle: p.style, axisLabelVisible: true, title: p.title }));
 }
 
 function renderGex() {
@@ -482,6 +512,11 @@ const flyPref = () => +$('flyPref').value;
 const convRules = (need = minConf()) => ({ minConf: need, maxConflicts: +$('maxConfl').value, gammaVeto: $('gammaVeto').checked });
 
 // SPX flow signals recorded by the server (P/C divergence, AG/NG shifts, power strike).
+// Quant Levels zone: today's open ± the 0DTE straddle priced at the previous close (see quant.mjs).
+async function loadQuant(sym, date) {
+  A.quant = date ? await fetch(`/api/quant?symbol=${sym}&date=${date}`).then((r) => (r.ok ? r.json() : null)).catch(() => null) : null;
+}
+
 async function loadFlow() {
   A.flow = await fetch('/api/flow').then((r) => (r.ok ? r.json() : null)).catch(() => null);
 }
@@ -562,7 +597,15 @@ function botEnv(h) {
   const rv = h === 'daily' ? (A.ip?.rvIntraday || A.rv5) : h === 'weekly' ? avg(A.rv5, A.rv20) : A.rv20;
   const sm = A.mkt.spot * iv.atm * Math.sqrt(Math.max(yearsTo(exp), 1 / 365));
   const idx = { ...(A.idx || {}), map: A.idx?.spx && A.mkt.symbol === 'SPY' ? A.mkt.spot / A.idx.spx.spot : null };
-  return { S: A.mkt.spot, horizon: h, lv, all: A.results, ip: A.ip, iv, rv, rsiD: A.rsiD, vix: A.vix, mem: A.memStats, sm, exp, idx, symbol: A.mkt.symbol, flow: A.flow };
+  return { S: A.mkt.spot, horizon: h, lv, all: A.results, ip: A.ip, iv, rv, rsiD: A.rsiD, vix: A.vix, mem: A.memStats, sm, exp, idx, symbol: A.mkt.symbol, flow: A.flow, quant: A.quant };
+}
+
+function quantRead() {
+  const Q = quantSet(), q = A.quant, ip = A.ip;
+  if (!Q) return '';
+  const zone = q?.em && ip?.open && q.date === ip.sessionDate ? ` Today's open ${ip.open.toFixed(2)} ± 0DTE move ${q.em.toFixed(2)}: <b>${(ip.open - q.em).toFixed(2)}–${(ip.open + q.em).toFixed(2)}</b>${q.prevEm ? ` (yesterday's ±${q.prevEm.toFixed(2)})` : ''}.` : '';
+  const v = (x) => `<b>${x ?? '—'}</b>`;
+  return `<p>Quant levels (${fmtExp(Q.next, false)} expiration, ${Q.fixed ? `fixed from ${q.from}` : 'live'}): AG ${v(Q.ag)}, P1 ${v(Q.p1)}, N1 ${v(Q.n1)}, max pain ${v(Q.mp)}${Q.mp0 != null ? `, 0DTE max pain ${v(Q.mp0)}` : ''}.${zone}</p>`;
 }
 
 function renderBotLabels() {
@@ -600,7 +643,8 @@ function renderBot() {
     : `Their hedging chases price, so moves tend to extend; watch <b>N1 ${L.N1?.price ?? '—'}</b> and the put wall <b>${L.PW?.price ?? '—'}</b>.`}</p>
     <p>Spot <b>${s.toFixed(2)}</b> is ${where}. Gamma flip ${lv.flip ? `<b>${lv.flip.toFixed(2)}</b> (${fmt.signed((s / lv.flip - 1) * 100, 2)}%)` : 'not found in ±8% range'}.
     Expected move to ${fmtExp([...lv.exps].sort()[0], false)}: <b>±${lv.em ? lv.em.toFixed(2) : '—'}</b>.
-    ${ip ? `Price is <b>${s >= ip.vwap ? 'above' : 'below'}</b> VWAP ${ip.vwap.toFixed(2)} and <b>${s >= ip.avwap2 ? 'above' : 'below'}</b> the 2-day AVWAP ${ip.avwap2.toFixed(2)}.` : ''}</p>`;
+    ${ip ? `Price is <b>${s >= ip.vwap ? 'above' : 'below'}</b> VWAP ${ip.vwap.toFixed(2)} and <b>${s >= ip.avwap2 ? 'above' : 'below'}</b> the 2-day AVWAP ${ip.avwap2.toFixed(2)}.` : ''}</p>
+    ${quantRead()}`;
   $('signals').innerHTML = Bot.SIGNALS.map((g) => `<span class="signal ${g.planned ? 'planned' : Bot.brain.signals[g.id] ? 'on' : ''}" data-signal="${g.id}" data-tip="${g.desc}">
     ${g.planned ? '' : `<input type="checkbox" ${Bot.brain.signals[g.id] ? 'checked' : ''} />`} ${g.name}${g.planned ? '<em>planned</em>' : ''}</span>`).join('');
   renderConfluence();
@@ -1185,7 +1229,7 @@ function wire() {
     const t = e.target.closest('[data-ind]');
     if (!t) return;
     P.ind[t.dataset.ind] = !P.ind[t.dataset.ind];
-    savePrefs(); renderToggles(); drawIndicators(A.candles.gmtoffset || 0);
+    savePrefs(); renderToggles(); drawIndicators(A.candles.gmtoffset || 0); drawLevelLines();
   };
   $('gexGroup').onchange = (e) => { P.gexGroup = e.target.value; savePrefs(); renderLevelsTab(); };
   $('gexMode').onchange = (e) => { P.gexMode = e.target.value; savePrefs(); renderGex(); };

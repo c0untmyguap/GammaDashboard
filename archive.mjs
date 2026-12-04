@@ -42,7 +42,7 @@ export function hasOpenInterest(raw) {
 // Gamma by strike for the daily, weekly and monthly expiration sets. Enough to rebuild any level without the full chain.
 export function gammaProfile(raw, range = ARCHIVE_CFG.gammaRange) {
   const mkt = buildMarket(raw), groups = {}, r0 = Math.round;
-  for (const g of ['daily', 'weekly', 'monthly']) {
+  for (const g of ['daily', 'next', 'weekly', 'monthly']) {
     const exps = groupExps(mkt, g, []);
     if (!exps.length) continue;
     const r = computeLevels(mkt, exps);

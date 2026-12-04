@@ -26,6 +26,7 @@ import { startFlow } from './flow.mjs';
 import { startRanker } from './ranker.mjs';
 import { startReview } from './review.mjs';
 import { startBounce } from './bounce.mjs';
+import { makeQuant } from './quant.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 try { if (fs.existsSync(path.join(ROOT, '.env'))) process.loadEnvFile(path.join(ROOT, '.env')); } catch (e) { console.error('Could not read .env:', e.message); }
@@ -136,7 +137,7 @@ async function getGamma(sym) {
     const raw = await getCachedChain(sym);
     const mkt = buildMarket(raw);
     const groups = {};
-    for (const g of ['daily', 'weekly', 'monthly']) {
+    for (const g of ['daily', 'next', 'weekly', 'monthly']) {
       const ex = groupExps(mkt, g, []);
       if (!ex.length) continue;
       const r = computeLevels(mkt, ex);
@@ -244,6 +245,11 @@ async function handle(req, res) {
       if (!/^\^?[A-Z_]{1,6}$/.test(sym)) return sendJson(res, 400, { error: 'Invalid symbol' });
       if (url.pathname === '/api/chain') return sendJson(res, 200, await getCachedChain(sym));
       if (url.pathname === '/api/gamma') return sendJson(res, 200, await getGamma(sym));
+      if (url.pathname === '/api/quant') {
+        const date = url.searchParams.get('date') || '';
+        if (!/^[A-Z]{1,6}$/.test(sym) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return sendJson(res, 400, { error: 'Needs symbol and date=YYYY-MM-DD' });
+        return sendJson(res, 200, await getQuant(sym, date));
+      }
       if (url.pathname === '/api/candles') {
         const tf = url.searchParams.get('tf') || '5m';
         return sendJson(res, 200, await cached(`candles:${sym}:${tf}`, 60_000, () => getCandles(sym, tf)));
@@ -263,6 +269,9 @@ async function handle(req, res) {
   }
 }
 const server = http.createServer(handle);
+
+// Quant Levels expected-move zone (open ± the 0DTE straddle priced at the previous close).
+const getQuant = makeQuant({ dir: DATA_DIR, getGamma });
 
 // SPX flow: P/C divergence, AG/NG shifts and power strike, scored on what price did next.
 const flow = startFlow({ dir: DATA_DIR, getChain: getCachedChain, record: process.env.FLOW !== 'off' });
@@ -295,6 +304,7 @@ function startTrader() {
         getCandles: cachedCandles,
         getGamma,
         getFlow: flow.status,
+        getQuant,
         dir: DATA_DIR,
       });
       ranker = startRanker({ dir: DATA_DIR, getCandles: cachedCandles, getHistory, getContext: trader.context });

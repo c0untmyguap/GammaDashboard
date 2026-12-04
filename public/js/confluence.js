@@ -13,7 +13,7 @@ import { flowSignals } from './flow.js';
 // Watch-only signals: shown, logged and ranked, but they never count for or against a trade. To let the bot use one,
 // delete its id here once the confluence ranker shows it holds up. avwap and vtrend are here because they overlap
 // session VWAP: the three used to count as three confluences for what is mostly one reading.
-export const WATCH = new Set(['avwap', 'vtrend', 'orb', 'pday', 'gap', 'vixday', 'rsi', 'gagree', 'dgex']);
+export const WATCH = new Set(['avwap', 'vtrend', 'orb', 'pday', 'gap', 'vixday', 'rsi', 'gagree', 'dgex', 'emzone', 'nextg']);
 
 const H = { daily: 'Intraday', weekly: 'Weekly', monthly: 'Monthly' };
 const lbl = (id) => LEVEL_DEFS.find((d) => d.id === id)?.label || id;
@@ -227,7 +227,7 @@ export function buildSignals(env) {
   }
   out.push(s);
 
-  out.push(...priceSignals(env), ...gammaWatch(env));
+  out.push(...priceSignals(env), ...gammaWatch(env), ...quantSignals(env));
   for (const x of out) if (WATCH.has(x.id) && !x.na) { x.raw = x.dir; x.dir = {}; x.na = true; x.watch = true; x.detail += ' Watching only: not counted.'; }
 
   // SPX intraday flow (P/C divergence, AG/NG shifts, power strike); each is n/a until its own results earn a vote
@@ -305,6 +305,36 @@ function gammaWatch(env) {
     d.detail = `Net GEX ${c >= 0 ? 'up' : 'down'} ${pct(Math.abs(c), 0)} since the open. Open interest is fixed during the day, so this reflects price and time, not new positions.`;
   }
   return [a, d];
+}
+
+// Quant Levels (a thinkorswim script, reverse-engineered in quant.mjs): AG / P1 / N1 of the next expiration, and
+// today's open ± the 0DTE straddle. Both are watch-only until the ranker shows they hold up.
+function quantSignals(env) {
+  const { S, ip, all, quant, sm } = env, D = ['daily'];
+  const side = (d, v) => (d > 0 ? { bull: v, bear: -v } : { bear: v, bull: -v });
+  const z = sig('emzone', 'Open ± 0DTE move', D);
+  if (!ip?.open || !quant?.em) { z.na = true; z.detail = "Needs today's open and the 0DTE straddle."; }
+  else {
+    const d = S - ip.open, a = Math.abs(d), em = quant.em, inner = quant.prevEm ? Math.min(em, quant.prevEm) : null;
+    const at = `${d >= 0 ? '+' : '−'}$${a.toFixed(2)} from the open ${$p(ip.open)}, expected move ±${em.toFixed(2)}`;
+    if (a >= em) { z.dir = { ...side(-d, 0.5), range: 0.5 }; z.detail = `${at}: beyond it, stretched.`; }
+    else if (inner != null && inner < em && a >= inner) { z.dir = side(-d, 0.5); z.detail = `${at}: inside the shaded reaction zone (from yesterday's ±${quant.prevEm.toFixed(2)}).`; }
+    else if (a < 0.5 * em) { z.dir = { range: 0.5 }; z.detail = `${at}: within half of it.`; }
+    else z.detail = `${at}.`;
+  }
+  // the set fixed at the previous close (as the script draws it); live next-expiration levels when it isn't archived
+  const n = all?.next, live = n && { next: n.exps[0], ag: n.levels.AG?.price, p1: n.levels.P1?.price, n1: n.levels.N1?.price, mp: n.levels.MP?.price };
+  const Q = quant?.levels && quant.date === ip?.sessionDate ? quant.levels : live, g = sig('nextg', 'Next-exp gamma (Quant levels)', D);
+  if (!Q) { g.na = true; g.detail = 'The next expiration has no open interest yet.'; }
+  else {
+    const { ag, p1, n1 } = Q, tol = 0.25 * sm, near = (p) => p != null && Math.abs(S - p) <= tol;
+    const set = `AG ${ag ?? '—'} · P1 ${p1 ?? '—'} · N1 ${n1 ?? '—'} · max pain ${Q.mp ?? '—'} (${Q.next})`;
+    if (near(ag) || near(p1)) { g.dir = { range: 0.75 }; g.detail = `Pinned near ${near(ag) ? `AG ${ag}` : `P1 ${p1}`}. ${set}.`; }
+    else if (near(n1)) { g.dir = { move: 0.5 }; g.detail = `At N1 ${n1}: hedging can speed a move through it. ${set}.`; }
+    else if (ag != null) { g.dir = side(ag - S, 0.5); g.detail = `AG ${ag} ${ag > S ? 'above' : 'below'} as a magnet. ${set}.`; }
+    else g.detail = `${set}.`;
+  }
+  return [z, g];
 }
 
 function vwapZones(env) {
