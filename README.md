@@ -113,7 +113,9 @@ The script's `th_r`, `yrr` and `yrb` (labels and the inner edge of its shaded zo
 Results through Dec 2, 2026 (167 sessions, 3,986 combinations): nothing proven. Session VWAP bounced 40% of the time (356 touches, t -3.6) and 2D AVWAP 57% (174 touches, t 2.2). Data: `/api/bounce?src=history|live&min=20`.
 
 ## Keeping it running
-`node keep-alive.mjs` starts the server when nothing answers on the port and restarts it if it stops or hangs. If you started the server by hand it only watches, then takes over when that one stops. `npm run restart` restarts the server it runs; `node keep-alive.mjs stop` stops both. Log: `DATA_DIR/server.log`. To start it when you sign in to Windows, put a shortcut to it in the Startup folder (`shell:startup`); delete the shortcut to turn that off. The computer still has to be awake.
+`node keep-alive.mjs` starts the server when nothing answers on the port and restarts it if it stops or hangs. If you started the server by hand it only watches, then takes over when that one stops. `npm run restart` restarts the server it runs; `node keep-alive.mjs stop` stops both. Log: `DATA_DIR/server.log`. The computer still has to be awake.
+
+**Watchdog (recommended).** `powershell -ExecutionPolicy Bypass -File install-watchdog.ps1` installs the Windows scheduled task "GammaDesk watchdog". It runs `watchdog.ps1` at sign-in and every 15 minutes on weekdays from 7:30 to 16:45. When the server isn't answering, it starts keep-alive hidden, so no window or app has to stay open. It shows a Windows notification during those hours, or any time it can't bring the server back. For a phone alert too, set `GAMMADESK_NTFY_TOPIC` in `.env` to a private, hard-to-guess ntfy topic. Log: `DATA_DIR/watchdog.log`. Remove it with `install-watchdog.ps1 -Remove`.
 
 The paper account and the bot's memory are saved crash-safe, with an hourly `*.backup.json` beside them. A damaged or missing account file is restored from its backup. To start a new account on purpose, stop the server and delete `paper-account.json` and `paper-account.backup.json`.
 

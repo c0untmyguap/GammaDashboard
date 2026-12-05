@@ -605,7 +605,7 @@ function quantRead() {
   if (!Q) return '';
   const zone = q?.em && ip?.open && q.date === ip.sessionDate ? ` Today's open ${ip.open.toFixed(2)} ± 0DTE move ${q.em.toFixed(2)}: <b>${(ip.open - q.em).toFixed(2)}–${(ip.open + q.em).toFixed(2)}</b>${q.prevEm ? ` (yesterday's ±${q.prevEm.toFixed(2)})` : ''}.` : '';
   const v = (x) => `<b>${x ?? '—'}</b>`;
-  return `<p>Quant levels (${fmtExp(Q.next, false)} expiration, ${Q.fixed ? `fixed from ${q.from}` : 'live'}): AG ${v(Q.ag)}, P1 ${v(Q.p1)}, N1 ${v(Q.n1)}, max pain ${v(Q.mp)}${Q.mp0 != null ? `, 0DTE max pain ${v(Q.mp0)}` : ''}.${zone}</p>`;
+  return `<p>Quant levels (${fmtExp(Q.next, false)} expiration, ${Q.fixed ? `fixed from ${q.from}` : `live${q?.missing ? `: ${q.missing}` : ''}`}): AG ${v(Q.ag)}, P1 ${v(Q.p1)}, N1 ${v(Q.n1)}, max pain ${v(Q.mp)}${Q.mp0 != null ? `, 0DTE max pain ${v(Q.mp0)}` : ''}.${zone}</p>`;
 }
 
 function renderBotLabels() {
