@@ -1,5 +1,5 @@
 # Installs (or updates) the Windows scheduled task "GammaDesk watchdog", which keeps GammaDesk running without any window
-# or the Claude app being open: at sign-in, and every 15 minutes on weekdays from 7:30 to 16:45, it runs watchdog.ps1.
+# or the Claude app being open: at sign-in, and every 15 minutes around the clock from Sunday to Friday (US stocks now trade 23/5), it runs watchdog.ps1.
 #   powershell -ExecutionPolicy Bypass -File install-watchdog.ps1            install and run it once now
 #   powershell -ExecutionPolicy Bypass -File install-watchdog.ps1 -Remove    remove it
 param([switch]$Remove)
@@ -15,8 +15,8 @@ Set-Content -Path $vbs -Encoding ASCII -Value @(
 )
 $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$vbs`"" -WorkingDirectory $root
 $logon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
-$day = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday, Tuesday, Wednesday, Thursday, Friday -At 7:30am
-$day.Repetition = (New-ScheduledTaskTrigger -Once -At 7:30am -RepetitionInterval (New-TimeSpan -Minutes 15) -RepetitionDuration (New-TimeSpan -Hours 9 -Minutes 15)).Repetition
+$day = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday, Monday, Tuesday, Wednesday, Thursday, Friday -At 12:00am
+$day.Repetition = (New-ScheduledTaskTrigger -Once -At 12:00am -RepetitionInterval (New-TimeSpan -Minutes 15) -RepetitionDuration (New-TimeSpan -Days 1)).Repetition
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName $name -Action $action -Trigger $logon, $day -Settings $settings -Principal $principal -Force `

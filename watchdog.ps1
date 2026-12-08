@@ -1,5 +1,5 @@
 # GammaDesk watchdog. The Windows scheduled task "GammaDesk watchdog" (see install-watchdog.ps1) runs this at sign-in and
-# every 15 minutes on weekdays from 7:30 to 16:45. If the server isn't answering it starts keep-alive (hidden, so no
+# every 15 minutes from Sunday to Friday. If the server isn't answering it starts keep-alive (hidden, so no
 # window can be closed by accident) and shows a Windows notification. Log: data\watchdog.log
 # Optional phone alert: put GAMMADESK_NTFY_TOPIC=<a private, hard-to-guess topic> in .env (ntfy.sh topics are public).
 $ErrorActionPreference = 'Stop'
