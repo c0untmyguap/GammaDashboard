@@ -90,7 +90,7 @@ export function createSchwab({ dir, appKey, appSecret, callback = 'https://127.0
       busy++;
       const start = queue.shift(), at = Math.max(Date.now(), nextAt);
       nextAt = at + PACE.gapMs;
-      setTimeout(start, at - Date.now());
+      setTimeout(start, Math.max(0, at - Date.now()));
     }
   }
   function paced(fn) {
@@ -187,7 +187,14 @@ export function createSchwab({ dir, appKey, appSecret, callback = 'https://127.0
 
   const authUrl = () => `${API}/v1/oauth/authorize?response_type=code&client_id=${encodeURIComponent(appKey || '')}&redirect_uri=${encodeURIComponent(callback)}`;
 
-  return { configured, connected, connect, disconnect, chain, bars, status, authUrl };
+  // Latest trade of one symbol (e.g. '/ES', which trades nearly 24 hours): { last, time } or null.
+  async function quote(sym) {
+    const d = await get('/marketdata/v1/quotes', { symbols: sym, fields: 'quote' });
+    const q = (d?.[sym] ?? Object.values(d || {})[0])?.quote; // '/ES' comes back keyed by the front contract, e.g. '/ESZ26'
+    return q?.lastPrice > 0 ? { last: q.lastPrice, time: q.tradeTime || q.quoteTime || null } : null;
+  }
+
+  return { configured, connected, connect, disconnect, chain, bars, quote, status, authUrl };
 }
 
 // Schwab chain JSON -> { symbol, timestamp, quote, expirations, contracts, source, delayed }

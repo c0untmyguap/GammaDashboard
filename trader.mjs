@@ -24,6 +24,7 @@ export const CFG = {
   startCapital: 10000,
   startDate: '2026-11-13',
   riskPerTrade: 0.05, // max loss per trade as a share of equity
+  budgetSlack: 0.05, // a single lot may exceed the per-trade budget by up to 5% (never the open-risk cap), so a top pick isn't lost by a few dollars
   maxOpenRisk: 0.35, // total max loss of open positions as a share of equity
   maxLots: 10,
   maxOpen: { daily: 1, weekly: 3, monthly: 2 },
@@ -183,7 +184,8 @@ function openTrades(c, date, hm) {
     }
     // take the highest-ranked conviction trade that fits the risk budget
     const eq = equityNow();
-    const budget = Math.min(CFG.riskPerTrade * eq, CFG.maxOpenRisk * eq - openRisk());
+    const room = CFG.maxOpenRisk * eq - openRisk(), budget = Math.min(CFG.riskPerTrade * eq, room);
+    const oneLot = (r) => (r <= Math.min(budget * (1 + CFG.budgetSlack), room) ? 1 : 0);
     const quoted = picked.list.filter((x) => offered(c.mkt, x.legs));
     if (!quoted.length) continue; // no live quotes at the moment: try again at the next check
     const sized = quoted.map((x) => {
@@ -191,7 +193,7 @@ function openTrades(c, date, hm) {
       const xn = contractsPerLot(xl);
       const xr = Math.max(x.risk, 1) + slipPerLot(xl) + xn * CFG.feePerContract * 2; // worst case includes the entry slippage
       const costLot = valueLot(c.mkt, xl) + slipPerLot(xl); // + debit paid / - credit received, after slippage
-      return { choice: x, legs: xl, n: xn, riskLot: xr, costLot, targetLot: Bot.targetProfit({ t: x.t, cost: costLot, st: x.st }), lots: Math.min(CFG.maxLots, Math.floor(budget / xr)) };
+      return { choice: x, legs: xl, n: xn, riskLot: xr, costLot, targetLot: Bot.targetProfit({ t: x.t, cost: costLot, st: x.st }), lots: Math.min(CFG.maxLots, Math.floor(budget / xr) || oneLot(xr)) };
     }).filter((z) => z.targetLot >= CFG.minTargetLot && !(CREDIT_ONLY.has(z.choice.t.id) && z.costLot >= 0));
     if (!sized.length) {
       state.sessions[key] = 'no-value';

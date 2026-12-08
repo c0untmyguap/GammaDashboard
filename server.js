@@ -78,12 +78,26 @@ let lastFallback = null;
 async function getChain(sym) {
   if (sym === 'ES') return getEsChain();
   if (useSchwab()) {
-    try { return await schwab.chain(sym); } catch (e) {
+    try { const raw = await schwab.chain(sym); return sym === 'SPX' ? await liveSpxSpot(raw) : raw; } catch (e) {
       lastFallback = { t: Date.now(), sym, error: e.message };
       console.error(`Schwab chain for ${sym} failed, using CBOE: ${e.message}`);
     }
   }
   return getCboeChain(sym);
+}
+
+// The $SPX index only prints 9:30-4:00 ET, so overnight and pre-market its quote is last night's. /ES trades nearly
+// 24 hours: then SPX spot = live /ES - the ES-SPX basis from the last overlapping bars, so the expected move, flip and
+// regime are priced around where SPX will actually open. The index's own last price is kept as index_last.
+async function liveSpxSpot(raw) {
+  const stale = Date.now() - Date.parse(`${raw.timestamp.replace(' ', 'T')}Z`) > 15 * 60e3;
+  if (!stale) return raw;
+  try {
+    const [es, b] = await Promise.all([cached('quote:/ES', 30_000, () => schwab.quote('/ES')), getEsBasis()]);
+    if (!es || !(es.time > Date.now() - 15 * 60e3) || !Number.isFinite(b?.basis)) return raw;
+    const spot = Math.round((es.last - b.basis) * 100) / 100;
+    return { ...raw, quote: { ...raw.quote, current_price: spot, close: spot, index_last: raw.quote.current_price, spot_from: '/ES - basis' } };
+  } catch (e) { console.error(`[spx] live spot from /ES failed: ${e.message}`); return raw; }
 }
 
 async function getCboeChain(sym) {
