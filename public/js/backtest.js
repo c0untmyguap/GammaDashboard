@@ -13,9 +13,9 @@
 // and a skew shape fitted to today's chain.
 import { bs, expiryMs, withClock } from './math.js';
 import { positionAt, strategyStats, netCost } from './strategies.js';
-import { TEMPLATES, FLY_FAMILY, marketContext, brain, exitHit } from './bot.js';
+import { TEMPLATES, FLY_FAMILY, marketContext, brain, exitHit, targetProfit } from './bot.js';
 import { sessions, intradayProfile, realizedVol, vixStats } from './indicators.js';
-import { buildSignals, scoreTemplate, qualifies } from './confluence.js';
+import { buildSignals, scoreTemplate, qualifies, wallVeto } from './confluence.js';
 
 const HOLD = { daily: 0, weekly: 5, monthly: 21 }; // sessions until expiration
 const CHECK = { daily: 1, weekly: 2, monthly: 13 }; // check management every N 15-min bars
@@ -63,7 +63,7 @@ function proxyLevels(S, sm, regime, flip, e) {
 }
 
 // Take-profit targets are measured after round-trip fees so a "win" is a win in the account.
-const managedHit = (c, pl) => exitHit(c, pl, c.contracts * FEES_PER_CONTRACT);
+const managedHit = (c, pl, elapsed) => exitHit(c, pl, c.contracts * FEES_PER_CONTRACT, elapsed);
 
 /**
  * opts: { bars (15m, ~60d), daily (1d, 1y), vix (1d, 1y), symbol, skew, scale: {daily, weekly, monthly},
@@ -143,7 +143,7 @@ export async function runBacktest(opts) {
           const cell = brain.post[ctx.key]?.[t.id];
           const learned = cell && cell.w ? cell.a / (cell.a + cell.b) : 0.5;
           const conviction = qualifies(sc, rules);
-          return { t, legs, st, cost, risk, sc, conviction, ctxKey: ctx.key, rank: (conviction ? 10 : 0) + learned * (1 + 0.15 * sc.net) + (FLY_FAMILY.has(t.id) ? flyBoost : 0), contracts: legs.reduce((a, l) => a + (l.type === 'S' ? 0 : l.qty), 0) };
+          return { t, legs, st, cost, risk, sc, conviction, horizon: h, wall: wallVeto(t, legs, lv, sc, S), ctxKey: ctx.key, rank: (conviction ? 10 : 0) + learned * (1 + 0.15 * sc.net) + (FLY_FAMILY.has(t.id) ? flyBoost : 0), contracts: legs.reduce((a, l) => a + (l.type === 'S' ? 0 : l.qty), 0) };
         } catch { return null; }
       }).filter(Boolean);
     });
@@ -160,7 +160,8 @@ export async function runBacktest(opts) {
       cands.forEach((c, q) => {
         if (!open[q]) return;
         const pl = positionAt(c.legs, cs[j].close, tMs, ivMult).pl;
-        if (managedHit(c, pl)) { open[q] = false; out[q] = { pl, exitSpot: cs[j].close, exitMs: tMs, reason: pl > 0 ? 'take profit' : 'stop' }; }
+        const why = managedHit(c, pl, (tMs - entryMs) / (expiryMs(e) - entryMs));
+        if (why) { open[q] = false; out[q] = { pl, exitSpot: cs[j].close, exitMs: tMs, reason: why === 'target' ? 'take profit' : why }; }
       });
     }
     const Sx = cs[exS.end].close, vx = vixClose(e);
@@ -178,7 +179,7 @@ export async function runBacktest(opts) {
       trades.push({
         horizon: h, date, exp: e, strat: c.t.id, name: c.t.name, bias: c.t.bias, picked: takes && c === top[0],
         conviction: c.conviction, conf: c.sc.conf.map((s) => s.name), conflicts: c.sc.conflict.map((s) => s.name),
-        legs: c.legs, entrySpot: S, cost: c.cost, risk: c.risk, regime, ctxKey: c.ctxKey,
+        legs: c.legs, entrySpot: S, cost: c.cost, risk: c.risk, rr: targetProfit(c) / c.risk, wall: c.wall, regime, ctxKey: c.ctxKey,
         exitSpot: out[q].exitSpot, exitMs: out[q].exitMs, reason: out[q].reason, pl, ror: pl / c.risk,
       });
     }

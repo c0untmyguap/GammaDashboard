@@ -28,7 +28,7 @@ export const GROUP_DEFS = [
 ];
 
 export function groupExps(mkt, groupId, customExps) {
-  const now = Date.now();
+  const now = clock();
   switch (groupId) {
     case 'daily': return mkt.exps.slice(0, 1);
     case 'next': { const today = new Date(clock()).toLocaleDateString('en-CA', { timeZone: 'America/New_York' }); return mkt.exps.filter((e) => e > today).slice(0, 1); }
@@ -41,7 +41,7 @@ export function groupExps(mkt, groupId, customExps) {
 const MIN_T = 1 / (365 * 24 * 4); // 15 minutes floor keeps 0DTE gamma finite
 
 export function computeLevels(mkt, exps, spot = mkt.spot) {
-  const now = Date.now();
+  const now = clock();
   const rows = new Map();
   const items = []; // for the gamma profile
   const painOI = []; // [k, type, oi] for max pain

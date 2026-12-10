@@ -4,7 +4,7 @@ import { loadMarket, loadCandles } from './data.js';
 import { computeLevels, groupExps, LEVEL_DEFS, GROUP_DEFS } from './levels.js';
 import { fmt, fmtExp, dte, yearsTo } from './math.js';
 import { vwapSeries, intradayProfile, realizedVol, rsi, vixStats, ivProfile } from './indicators.js';
-import { buildSignals, scoreTemplate, horizonLean, entryPlan, qualifies } from './confluence.js';
+import { buildSignals, scoreTemplate, horizonLean, entryPlan, qualifies, WATCH } from './confluence.js';
 import { flowSignals } from './flow.js';
 import * as Memory from './memory.js';
 import { runBacktest, summarize, fitSkew } from './backtest.js';
@@ -794,7 +794,7 @@ function tradeCard(tr, i) {
         sc.conflict.map((x) => `<div class="bad" data-tip="${attr(x.detail)}"><b>${x.name}</b>: ${short(x.detail)}</div>`).join('')}</div>
       <div class="entry">
         <div>Market mid: <b>${pxFmt(pl.entryPx)}</b>${pl.fairPx != null ? ` · fair at realized vol ${fmt.pct(pl.fairIv, 1)}: <b>${pxFmt(pl.fairPx)}</b>` : ''}</div>
-        <div>Profit target: <b class="pos">+${fmt.usd(Bot.targetProfit(tr), 0)}</b> after fees (${Math.round((Bot.FLY_FAMILY.has(tr.t.id) ? Bot.EXIT.flyTp : Bot.EXIT.tp) * 100)}% of ${tr.cost < 0 ? 'credit' : tr.st.unlimitedUp ? 'debit' : 'max profit'}), then close</div>
+        <div>Profit target: <b class="pos">+${fmt.usd(Bot.targetProfit(tr), 0)}</b> after fees (${Math.round(Bot.exitPlan(tr.t.id, tr.cost, tr.horizon).tp * 100)}% of ${tr.cost < 0 ? 'credit' : tr.st.unlimitedUp ? 'debit' : 'max profit'}; ${fmt.pct(Bot.targetProfit(tr) / tr.risk, 0)} of max loss), then close · ${holdTxt(Bot.exitPlan(tr.t.id, tr.cost, tr.horizon), tr.cost)}</div>
         ${edge != null ? `<div>IV edge: <b class="${edge > 0 ? 'pos' : 'neg'}">${fmt.signed(edge, 2)}/sh</b> (${edgeTxt})</div>` : ''}
         ${pl.trigger ? `<div>Better entry: ${tr.t.bias === 'bull' ? 'dip' : 'pop'} to <b>${pl.trigger.price.toFixed(2)}</b> (${pl.trigger.label}) → limit <b>${pxFmt(pl.triggerPx)}</b></div>`
         : `<div class="hint">${tr.t.bias === 'range' ? 'Range trade: enter while price holds between the levels.' : tr.t.bias === 'move' ? 'Long-vol trade: enter before the move; no pullback trigger.' : 'No confluence level within 1σ for a better fill.'}</div>`}
@@ -1123,11 +1123,57 @@ function renderPaper() {
     <p>Each trading day: train at the open, then from <b>10:00 ET</b> open the top conviction pick per horizon (intraday until 1:30 PM, weekly/monthly until 3:00 PM).
     Conviction = <b>${r.minConf}+ confluences</b>${r.gammaVeto ? ', <b>gamma veto</b> on' : ''}${r.maxConflicts < 99 ? `, ≤${r.maxConflicts} conflicts` : ''}; butterfly preference ${cfg.flyPref}.</p>
     <p>Sizing: max loss per trade ≤ <b>${fmt.pct(cfg.riskPerTrade, 0)}</b> of equity, all open risk ≤ <b>${fmt.pct(cfg.maxOpenRisk, 0)}</b>, at most ${cfg.maxOpen.daily} intraday / ${cfg.maxOpen.weekly} weekly / ${cfg.maxOpen.monthly} monthly open.</p>
-    <p>Exits: profit target <b>${fmt.pct(cfg.exit.tp, 0)}</b> for spreads, <b>${fmt.pct(cfg.exit.flyTp, 0)}</b> for butterflies/flyagonals (after fees); stops at 2× credit or 50–60% of debit; otherwise settle at expiration.</p>
+    <p>Entries need a profit target of at least <b>${fmt.pct(cfg.minReward ?? 0, 0)}</b> of the trade's max loss. Exits follow each strategy's holding plan (targets after fees; time = share of the time to expiration):</p>
+    <ul>${Object.values(Bot.PROFILES).map((p) => `<li><b>${p.label}</b>: ${['daily', 'weekly', 'monthly'].map((h) => { const x = { ...p, ...(p.by?.[h] || {}) }; return `${h} ${fmt.pct(x.tp, 0)} target · ${holdTxt(x, ['creditVert', 'condor', 'bwb'].includes(Bot.profileKey(p.ids[0])) ? -1 : 1)}`; }).join('; ')}</li>`).join('')}</ul>
+    <p>Watch-only: the wall veto flags directional trades that need to break the nearest wall while Location vs walls disagrees; it is logged, not enforced.</p>
     <p>Fills at chain mid ± $${cfg.slipPerLeg.toFixed(2)}/leg, $${cfg.feePerContract} per contract per side. Skips trades with a profit target under $${cfg.minTargetLot} per lot, and credit spreads that pay no credit. Positions are checked every 2 minutes on real-time data (5 on delayed), so real fills and stops would differ.</p>`;
 }
 
+// stop and time exit of a holding plan, in words; cost < 0 = credit trade
+function holdTxt(x, cost) {
+  const stop = x.sl == null ? 'no stop' : cost < 0 ? `stop ${x.sl}× credit` : `stop ${fmt.pct(x.sl, 0)} of debit`;
+  return `${stop} · ${x.timeExit == null ? 'hold to expiration' : `out at ${fmt.pct(x.timeExit, 0)} of the time`}`;
+}
+
 // ---------------- daily review ----------------
+// ---------------- bot learning ----------------
+// The server's learner can switch signals between counted and watch-only, enforce the wall veto, nudge strategy
+// rankings and step exit plans. The app applies the same overrides so its idea cards match the paper bot.
+const BASE = { watch: new Set(WATCH), by: Object.fromEntries(Object.entries(Bot.PROFILES).map(([k, p]) => [k, JSON.stringify(p.by || {})])) };
+function applyLearning(ov) {
+  if (!ov) return;
+  WATCH.clear();
+  for (const id of BASE.watch) WATCH.add(id);
+  for (const id of ov.count || []) WATCH.delete(id);
+  for (const id of ov.watch || []) WATCH.add(id);
+  for (const [fam, p] of Object.entries(Bot.PROFILES)) {
+    p.by = JSON.parse(BASE.by[fam]);
+    for (const [h, x] of Object.entries(ov.exits?.[fam] || {})) p.by[h] = { ...(p.by[h] || {}), ...x };
+  }
+}
+async function loadLearning() {
+  A.learning = await fetch('/api/learning', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  applyLearning(A.learning?.overrides);
+  if (!$('lnDay')) return;
+  const J = A.learning?.journal || [], cur = $('lnDay').value;
+  $('lnDay').innerHTML = J.map((j) => `<option value="${j.date}">${j.date}${j.applied.length ? ` · ${j.applied.length} change(s)` : ''}${j.reverted.length ? ` · ${j.reverted.length} reverted` : ''}</option>`).join('');
+  if (J.some((j) => j.date === cur)) $('lnDay').value = cur;
+  renderLearning();
+}
+function renderLearning() {
+  const L = A.learning, j = L?.journal.find((x) => x.date === $('lnDay').value);
+  $('lnChanges').innerHTML = ''; $('lnIdeas').innerHTML = '';
+  if (!L) { $('lnBody').innerHTML = '<p class="hint">Learning unavailable. Restart the server to turn it on.</p>'; return; }
+  const list = (t, a, cls = '') => (a?.length ? `<p><b class="${cls}">${t}</b></p><ul>${a.map((x) => `<li>${x}</li>`).join('')}</ul>` : '');
+  const ov = L.overrides, active = [...ov.count.map((x) => `counting ${x}`), ...ov.watch.map((x) => `${x} watch-only`), ...(ov.wallVeto ? ['wall veto enforced'] : []),
+    ...Object.entries(ov.bias).map(([k, v]) => `rank ${k} ${v > 0 ? '+' : ''}${v}`), ...Object.entries(ov.exits).flatMap(([f, hs]) => Object.entries(hs).map(([h, x]) => `${f} ${h} exit ${Object.entries(x).map(([k, v]) => `${k} ${v}`).join(', ')}`))];
+  $('lnBody').innerHTML = `<p>${L.msg} <span class="hint">${L.outcomes.resolved.toLocaleString()} of ${L.outcomes.total.toLocaleString()} candidates resolved.</span></p>
+    <p>Active changes from learning: ${active.length ? `<b>${active.join(' · ')}</b>` : 'none yet'}. <span class="hint">Changes need ${L.cfg.minN}+ sessions of evidence. Never changed automatically: gamma signals, the 6-confluence rule, gamma veto, sizing and the reward floor.</span></p>
+    ${j ? `${list('Decision gaps', j.gaps)}${list('Lessons', j.lessons)}${list('Changes applied', j.applied, 'pos')}${list('Changes reverted', j.reverted, 'neg')}${list('Kept after probation', j.kept, 'pos')}${list('Recognized old ideas', j.recognized, 'pos')}${list('Ideas on watch', j.proposals)}` : '<p class="hint">No learning pass yet.</p>'}`;
+  if (L.changes.length) $('lnChanges').innerHTML = `<thead><tr><th>Date</th><th class="left">Change</th><th>Evidence</th><th>Status</th></tr></thead><tbody>${L.changes.map((c) => `<tr><td>${c.date}</td><td class="left">${c.desc}</td><td>${fmt.signed(c.evidence.effect * 100, 0)}% · t ${c.evidence.t.toFixed(1)} · ${c.evidence.n} sess.</td><td>${c.status}${c.post ? ` (${fmt.signed(c.post.effect * 100, 0)}% over ${c.post.n})` : ''}${c.retired ? ' · retired' : ''}</td></tr>`).join('')}</tbody>`;
+  if (L.ideas.length) $('lnIdeas').innerHTML = `<thead><tr><th class="left">Idea (memory)</th><th>First seen</th><th>Times seen</th><th>Last evidence</th><th>Status</th></tr></thead><tbody>${L.ideas.map((i) => { const h = i.history.at(-1); return `<tr><td class="left">${i.desc}</td><td>${i.firstSeen}</td><td>${i.history.length}</td><td>${fmt.signed(h.effect * 100, 0)}% · t ${h.t} · ${h.n} sess.</td><td>${i.status}${i.reverts ? ` · reverted ${i.reverts}×` : ''}</td></tr>`; }).join('')}</tbody>`;
+}
+
 async function loadReviews() {
   A.reviews = await fetch('/api/reviews').then((r) => (r.ok ? r.json() : null)).catch(() => null);
   const R = A.reviews?.reviews || [], cur = $('rvDay').value;
@@ -1143,7 +1189,7 @@ function renderReview() {
   const m = r.market, list = (t, a, cls) => `<p><b class="${cls}">${t}</b>${a.length ? `</p><ul>${a.map((x) => `<li>${x}</li>`).join('')}</ul>` : ': nothing to report.</p>'}`;
   $('rvBody').innerHTML = `<p><b>${m.type} day.</b> SPY ${m.close.toFixed(2)}, ${fmt.signed(m.move)} (${fmt.signed(m.sigma, 1)}σ) · range ${m.rangeSigma.toFixed(1)}σ · gap ${fmt.signed(m.gapSigma, 1)}σ${m.vix ? ` · VIX ${m.vixPrev.toFixed(1)} → ${m.vix.toFixed(1)}` : ''}.
     Account <b class="${r.account.pl >= 0 ? 'pos' : 'neg'}">${fmt.usd(r.account.pl)}</b> to ${fmt.usd(r.account.end)}.</p>
-    ${list('What went right', r.right, 'pos')}${list('What went wrong', r.wrong, 'neg')}${r.notTraded.length ? list('Not traded', r.notTraded, '') : ''}
+    ${list('What went right', r.right, 'pos')}${list('What went wrong', r.wrong, 'neg')}${r.notTraded.length ? list('Not traded', r.notTraded, '') : ''}${r.watch?.length ? list('Watch-only rules', r.watch, '') : ''}
     <p class="hint">Logged: ${r.data.checks} account checks, ${r.data.signalSlots} of ${r.data.slots ?? 12} signal snapshots, ${r.data.flow} SPX flow snapshots${r.data.gamma == null ? '' : `, ${r.data.gamma} of ${r.data.gammaSlots ?? 26} SPX gamma profiles`}.${r.late ? ' Written later from saved data.' : ''}</p>`;
   if (r.trades.length) $('rvTrades').innerHTML = `<thead><tr><th>Trade</th><th>P/L</th><th>Price</th><th>Time</th><th>Vol / quotes</th><th>Costs</th><th>Root cause</th><th>Detail</th></tr></thead><tbody>${r.trades.map((t) => `<tr><td class="left">${t.name}</td>${num(t.pl)}${['price', 'time', 'vol', 'costs'].map((k) => num(t.parts[k])).join('')}<td class="left"><b>${t.cause}</b></td><td class="left hint" style="white-space:normal;min-width:260px">${t.notes.join(' ')}</td></tr>`).join('')}</tbody>`;
   if (r.signals.length) $('rvSignals').innerHTML = `<thead><tr><th>Signal that day</th><th>Call</th><th>Snapshots</th><th>Right</th><th>Avg move to close (SPX pts)</th></tr></thead><tbody>${r.signals.map((s) => `<tr><td class="left">${s.name}</td><td>${CHIP[s.thesis]}</td><td>${s.n}</td><td class="${s.right / s.n >= 0.5 ? 'pos' : 'neg'}">${s.right} (${fmt.pct(s.right / s.n, 0)})</td><td>${fmt.signed(s.pts, 1)}</td></tr>`).join('')}</tbody>`;
@@ -1161,9 +1207,10 @@ function wire() {
     if (t.dataset.tab === 'bot') renderBot();
     if (t.dataset.tab === 'backtest') { renderForward(); renderBt(); loadArchiveStatus(); }
     clearInterval(PA.timer);
-    if (t.dataset.tab === 'paper') { loadPaper(); loadReviews(); PA.timer = setInterval(loadPaper, 60_000); }
+    if (t.dataset.tab === 'paper') { loadPaper(); loadReviews(); loadLearning(); PA.timer = setInterval(loadPaper, 60_000); }
     window.dispatchEvent(new Event('resize'));
   }));
+  $('lnDay').onchange = renderLearning;
   $('dataBtn').onclick = async () => { await loadSource(); renderDataDialog(); $('dataDialog').showModal(); };
   $('dataBody').addEventListener('click', schwabAction);
   setInterval(loadSource, 5 * 60e3);
@@ -1302,9 +1349,11 @@ function wire() {
   $('flyPref').oninput = () => { renderBotLabels(); $('btFlyPref').value = flyPref(); if (lastTrades.length) generateIdeas(); };
   $('btFlyPref').onchange = () => { $('flyPref').value = $('btFlyPref').value; renderBotLabels(); };
   // profit targets: one setting shared by training, idea cards and the backtest (selects kept in sync)
+  // "Per strategy" (both selects) = the holding plans in Bot.PROFILES; any % switches to flat targets (what-if)
   const syncTp = (cls, key) => document.querySelectorAll(`.${cls}`).forEach((el) => (el.onchange = () => {
-    Bot.EXIT[key] = +el.value;
+    if (el.value !== 'plan') Bot.EXIT[key] = +el.value;
     document.querySelectorAll(`.${cls}`).forEach((o) => (o.value = el.value));
+    Bot.EXIT.profiles = [...document.querySelectorAll('.tp-spread, .tp-fly')].every((o) => o.value === 'plan');
     if (lastTrades.length) renderTrades();
   }));
   syncTp('tp-spread', 'tp');
@@ -1364,4 +1413,4 @@ initBuilder();
 renderToggles();
 wire();
 $('tickerInput').value = P.symbol;
-loadAll();
+loadLearning().finally(() => loadAll()); // the bot's learned overrides first, so idea cards match the paper bot

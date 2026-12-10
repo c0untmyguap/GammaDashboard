@@ -1,5 +1,5 @@
 // Market data loading and chain normalization.
-import { expiryMs, bs, yearsTo } from './math.js';
+import { expiryMs, bs, yearsTo, clock } from './math.js';
 
 export function mid(o) {
   if (!o) return NaN;
@@ -22,7 +22,7 @@ export async function loadMarket(symbol) {
 
 // Shared with the server-side paper trader, which passes the raw /api/chain payload.
 export function buildMarket(j) {
-  const now = Date.now();
+  const now = clock();
   const spot = j.quote.current_price || j.quote.close;
   const byExp = new Map();
   for (const e of j.expirations) if (expiryMs(e) > now) byExp.set(e, { exp: e, calls: new Map(), puts: new Map(), strikes: [] });

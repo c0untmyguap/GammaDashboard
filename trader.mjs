@@ -11,11 +11,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildMarket, nearestStrike } from './public/js/data.js';
-import { expiryMs, yearsTo, closeMin } from './public/js/math.js';
+import { expiryMs, yearsTo, closeMin, withClock } from './public/js/math.js';
 import { readJson, writeJson } from './safefile.mjs';
 import { computeLevels, groupExps } from './public/js/levels.js';
 import { intradayProfile, realizedVol, rsi, vixStats, ivProfile } from './public/js/indicators.js';
-import { buildSignals, scoreTemplate, qualifies, entryPlan } from './public/js/confluence.js';
+import { buildSignals, scoreTemplate, qualifies, entryPlan, wallVeto, watchVotes } from './public/js/confluence.js';
 import * as Bot from './public/js/bot.js';
 import { describeLegs } from './public/js/strategies.js';
 
@@ -30,9 +30,11 @@ export const CFG = {
   maxOpen: { daily: 1, weekly: 3, monthly: 2 },
   entryFrom: 10 * 60, // minutes after midnight ET
   entryUntil: { daily: 13 * 60 + 30, weekly: 15 * 60, monthly: 15 * 60 },
-  rules: { minConf: 6, maxConflicts: 99, gammaVeto: true },
+  rules: { minConf: 6, maxConflicts: 99, gammaVeto: true, wallVeto: false }, // wallVeto: only the learner turns it on, on evidence
+  familyBias: {}, // rank nudges per "family horizon", set by the learner (learner.mjs)
   flyPref: 0.3,
-  exit: { tp: 0.5, flyTp: 0.2 },
+  exit: { profiles: true }, // per-strategy holding plans: Bot.PROFILES (target, stop, time exit per family and horizon)
+  minReward: 0.2, // skip trades whose profit target is under 20% of their max loss (backtest: those averaged ~0% return on risk)
   train: { episodes: 2000, rvPos: 0.8, rvNeg: 1.25, pin: 0.6, reliability: 0.7 },
   slipPerLeg: 0.02, // $ per share worse than mid on every leg, each side
   feePerContract: 0.65, // per contract per side
@@ -103,22 +105,29 @@ function equityNow() {
 const openRisk = () => state.positions.reduce((a, p) => a + p.riskLot * p.lots, 0);
 
 // ---------- market context ----------
-async function context() {
-  const raw = await ctx.getChain(CFG.symbol);
+// gather() fetches (async); assemble() is pure and follows the math.js clock, so the learner can rebuild a past
+// decision from archived chains with withClock(). `src` defaults to the live data feeds.
+async function gather(src = ctx) {
+  const soft = (p) => (p ? p.catch(() => null) : null);
+  const raw = await src.getChain(CFG.symbol);
+  const [i5, d1, vx] = await Promise.all([soft(src.getCandles(CFG.symbol, '5m')), soft(src.getCandles(CFG.symbol, '1d')), soft(src.getCandles('^VIX', '1d'))]);
+  const ip0 = i5 ? intradayProfile(i5.candles, i5.gmtoffset) : null;
+  const quant = ip0 && src.getQuant ? await soft(src.getQuant(CFG.symbol, ip0.sessionDate)) : null;
+  // index gamma: SPX (big-money hedging), /ES = SPX + basis, QQQ (tech)
+  const [spx, es, qqq] = await Promise.all(['SPX', 'ES', 'QQQ'].map((s) => (src.getGamma ? soft(src.getGamma(s)) : null)));
+  return { raw, i5, d1, vx, quant, spx, es, qqq, flow: src.getFlow?.() ?? null };
+}
+export function assemble(b) {
+  const { raw, i5, d1, vx, quant, spx, es, qqq } = b;
   const mkt = buildMarket(raw);
   if (!(mkt.spot > 0) || !mkt.exps.length) throw new Error(`The ${CFG.symbol} chain came back empty`);
-  const soft = (p) => p.catch(() => null);
-  const [i5, d1, vx] = await Promise.all([soft(ctx.getCandles(CFG.symbol, '5m')), soft(ctx.getCandles(CFG.symbol, '1d')), soft(ctx.getCandles('^VIX', '1d'))]);
   const results = {};
   for (const g of HZ) { const ex = groupExps(mkt, g, []); const r = ex.length ? computeLevels(mkt, ex) : null; results[g] = r?.total ? r : null; } // no open interest = unknown, not "positive gamma"
   { const ex = groupExps(mkt, 'next', []); const r = ex.length ? computeLevels(mkt, ex) : null; results.next = r?.total ? r : null; } // Quant Levels set (watch-only signal)
   const ip = i5 ? intradayProfile(i5.candles, i5.gmtoffset) : null;
-  const quant = ip && ctx.getQuant ? await soft(ctx.getQuant(CFG.symbol, ip.sessionDate)) : null;
   const rv5 = d1 ? realizedVol(d1.candles, 5) : null, rv20 = d1 ? realizedVol(d1.candles, 20) : null;
   const vix = vx ? vixStats(vx.candles, vx.gmtoffset) : null;
   const rsiD = d1 ? rsi(d1.candles.map((c) => c.close)) : null;
-  // index gamma: SPX (big-money hedging), /ES = SPX + basis, QQQ (tech)
-  const [spx, es, qqq] = await Promise.all(['SPX', 'ES', 'QQQ'].map((s) => (ctx.getGamma ? soft(ctx.getGamma(s)) : null)));
   const idx = { spx, es, qqq, map: spx && CFG.symbol === 'SPY' ? mkt.spot / spx.spot : null };
   const env = (h) => {
     const lv = results[h];
@@ -127,12 +136,14 @@ async function context() {
     const iv = ivProfile(mkt, exp);
     const rv = h === 'daily' ? (ip?.rvIntraday || rv5) : h === 'weekly' ? ((rv5 || 0) + (rv20 || 0)) / 2 || null : rv20;
     const sm = mkt.spot * iv.atm * Math.sqrt(Math.max(yearsTo(exp), 1 / 365));
-    return { S: mkt.spot, horizon: h, lv, all: results, ip, iv, rv, rsiD, vix, mem: null, sm, exp, idx, symbol: CFG.symbol, flow: ctx.getFlow?.() ?? null, quant };
+    return { S: mkt.spot, horizon: h, lv, all: results, ip, iv, rv, rsiD, vix, mem: null, sm, exp, idx, symbol: CFG.symbol, flow: b.flow, quant };
   };
   return { raw, mkt, results, ip, d1, env, idx };
 }
+async function context(src) { return assemble(await gather(src)); }
 
-function pick(c, h) {
+// Every strategy template for one horizon, scored and ranked (conviction first).
+export function rankAll(c, h) {
   const e = c.env(h);
   if (!e) return null;
   const signals = buildSignals(e);
@@ -142,12 +153,79 @@ function pick(c, h) {
     const plan = entryPlan(x.legs, x.t.bias, e);
     const cell = Bot.brain.post[key]?.[x.t.id];
     const learned = cell && cell.w ? cell.a / (cell.a + cell.b) : 0.5;
-    const conviction = qualifies(sc, CFG.rules);
-    const rank = (conviction ? 10 : 0) + learned * (1 + 0.15 * sc.net) + (plan.edge > 0 ? 0.05 : 0) + (Bot.FLY_FAMILY.has(x.t.id) ? CFG.flyPref : 0);
-    return { ...x, sc, plan, learned, conviction, rank, key, exp: e.exp, entry: { regime: e.lv.regime, flip: e.lv.flip, cw: e.lv.levels.CW?.price, pw: e.lv.levels.PW?.price, iv: e.iv.atm, rv: e.rv, sm: e.sm, vix: e.vix?.value } };
+    const wall = wallVeto(x.t, x.legs, e.lv, sc, c.mkt.spot); // watch-only unless the learner turned rules.wallVeto on
+    const conviction = qualifies(sc, CFG.rules) && !(CFG.rules.wallVeto && wall);
+    const fam = Bot.profileKey(x.t.id);
+    const rank = (conviction ? 10 : 0) + learned * (1 + 0.15 * sc.net) + (plan.edge > 0 ? 0.05 : 0) + (Bot.FLY_FAMILY.has(x.t.id) ? CFG.flyPref : 0) + (CFG.familyBias[`${fam} ${h}`] || 0);
+    return { ...x, sc, plan, learned, conviction, rank, key, wall, fam, watch: watchVotes(x.t, signals), exp: e.exp, entry: { regime: e.lv.regime, flip: e.lv.flip, cw: e.lv.levels.CW?.price, pw: e.lv.levels.PW?.price, iv: e.iv.atm, rv: e.rv, sm: e.sm, vix: e.vix?.value } };
   }).sort((a, b) => b.rank - a.rank);
-  const conviction = ranked.filter((x) => x.conviction);
-  return conviction.length ? { list: conviction } : { none: true, best: ranked[0] };
+  return { e, key, ranked, signals };
+}
+
+// Price one candidate as the trader would fill it: mid + slippage, worst-case risk incl. fees, target after the plan.
+function price(c, x, h) {
+  const legs = x.legs.map(({ id, ...l }) => l);
+  const n = contractsPerLot(legs);
+  const riskLot = Math.max(x.risk, 1) + slipPerLot(legs) + n * CFG.feePerContract * 2; // worst case includes the entry slippage
+  const costLot = valueLot(c.mkt, legs) + slipPerLot(legs); // + debit paid / - credit received, after slippage
+  return { legs, n, riskLot, costLot, targetLot: Bot.targetProfit({ t: x.t, cost: costLot, st: x.st, horizon: h }) };
+}
+
+// Entry gates, in order. Returns why each template was not taken (gate), the tradable list (ok) and the pick (fit).
+// budget = null skips sizing (the learner's rebuilt decisions have no account to size against).
+function screen(c, r, h, budget = null, room = Infinity) {
+  const gate = new Map();
+  for (const x of r.ranked) if (!x.conviction) gate.set(x.t.id, CFG.rules.wallVeto && x.wall && qualifies(x.sc, CFG.rules) ? 'wall-veto' : 'not-conviction');
+  const list = r.ranked.filter((x) => x.conviction);
+  const quoted = list.filter((x) => offered(c.mkt, x.legs));
+  for (const x of list) if (!quoted.includes(x)) gate.set(x.t.id, 'no-quote');
+  const oneLot = (rk) => (budget != null && rk <= Math.min(budget * (1 + CFG.budgetSlack), room) ? 1 : 0);
+  const sized = quoted.map((x) => { const p = price(c, x, h); return { choice: x, ...p, lots: budget == null ? 1 : Math.min(CFG.maxLots, Math.floor(budget / p.riskLot) || oneLot(p.riskLot)) }; });
+  for (const z of sized) {
+    if (z.targetLot < CFG.minTargetLot || (CREDIT_ONLY.has(z.choice.t.id) && z.costLot >= 0)) gate.set(z.choice.t.id, 'no-value');
+    else if (z.targetLot < CFG.minReward * z.riskLot) gate.set(z.choice.t.id, 'low-reward');
+  }
+  const ok = sized.filter((z) => !gate.has(z.choice.t.id));
+  const fit = ok.find((z) => z.lots >= 1) || null;
+  for (const z of ok) if (z !== fit) gate.set(z.choice.t.id, z.lots < 1 ? 'budget' : 'ranked-lower');
+  return { gate, list, quoted, sized, ok, fit };
+}
+
+// The full decision for one horizon: every candidate with its price, signals and gate. The learner replays these against
+// the archived chains afterwards to see which trade would have been best and what kept the bot from it.
+export function decisionOf(c, r, gate, takenId, at, extra = {}) {
+  const cands = [];
+  for (const x of r.ranked) {
+    if (!offered(c.mkt, x.legs)) continue;
+    const p = price(c, x, r.e.horizon);
+    cands.push({
+      id: x.t.id, name: x.t.name, fam: x.fam, bias: x.t.bias, conv: x.conviction, gate: x.t.id === takenId ? 'taken' : gate.get(x.t.id) || 'unknown',
+      rank: +x.rank.toFixed(3), learned: +x.learned.toFixed(3), conf: x.sc.conf.map((s) => s.id), conflict: x.sc.conflict.map((s) => s.id),
+      wconf: x.watch.conf, wconflict: x.watch.conflict, wall: x.wall, legs: p.legs, n: p.n, costLot: p.costLot, riskLot: p.riskLot, targetLot: p.targetLot,
+      rr: p.targetLot / p.riskLot, maxProfitLot: x.st.maxProfit, unlimitedUp: x.st.unlimitedUp, exp: x.exp, expMs: Math.min(...p.legs.filter((l) => l.type !== 'S').map((l) => expiryMs(l.exp))),
+    });
+  }
+  const e = r.e;
+  return { date: et(at).date, h: e.horizon, at, ctxKey: r.key, spot: c.mkt.spot, regime: e.lv.regime, flip: e.lv.flip, cw: e.lv.levels.CW?.price ?? null, pw: e.lv.levels.PW?.price ?? null, sm: e.sm, iv: e.iv.atm, rv: e.rv, vix: e.vix?.value ?? null, taken: takenId, names: Object.fromEntries((r.signals || []).map((x) => [x.id, x.name])), cands, ...extra };
+}
+// Rebuild a past decision from archived data (no account: gates stop at "eligible"); `takenId` = what the paper bot took.
+export function rebuildDecision(bundle, h, at, takenId) {
+  return withClock(at, () => {
+    const c = assemble(bundle);
+    const r = rankAll(c, h);
+    if (!r) return null;
+    const s = screen(c, r, h);
+    for (const z of s.ok) s.gate.set(z.choice.t.id, 'eligible');
+    return decisionOf(c, r, s.gate, takenId, at, { rebuilt: true });
+  });
+}
+function recordDecision(d) {
+  try {
+    const f = path.join(ctx.dir, 'decisions', `${d.date}.json`);
+    const all = readJson(f) || {};
+    all[d.h] = d;
+    writeJson(f, all);
+  } catch (e) { console.error(`[paper] Could not save the decision record: ${e.message}`); }
 }
 
 // ---------- actions ----------
@@ -174,52 +252,53 @@ function openTrades(c, date, hm) {
       log(`${HL[h]}: no 0DTE entry today — the options data is 15-min delayed (CBOE). Intraday trading turns on automatically with a real-time Schwab connection.`);
       continue;
     }
-    if (state.positions.filter((p) => p.horizon === h).length >= CFG.maxOpen[h]) { state.sessions[key] = 'max-open'; continue; }
-    const picked = pick(c, h);
-    if (!picked) continue;
-    if (picked.none) {
-      state.sessions[key] = 'stood-aside';
-      log(`${HL[h]}: stood aside — best idea ${picked.best?.t.name ?? '—'} had ${picked.best?.sc.conf.length ?? 0} confluences (need ${CFG.rules.minConf}${CFG.rules.gammaVeto ? ', gamma veto on' : ''}).`);
-      continue;
-    }
-    // take the highest-ranked conviction trade that fits the risk budget
+    const r = rankAll(c, h);
+    if (!r) continue;
+    const full = state.positions.filter((p) => p.horizon === h).length >= CFG.maxOpen[h];
     const eq = equityNow();
     const room = CFG.maxOpenRisk * eq - openRisk(), budget = Math.min(CFG.riskPerTrade * eq, room);
-    const oneLot = (r) => (r <= Math.min(budget * (1 + CFG.budgetSlack), room) ? 1 : 0);
-    const quoted = picked.list.filter((x) => offered(c.mkt, x.legs));
-    if (!quoted.length) continue; // no live quotes at the moment: try again at the next check
-    const sized = quoted.map((x) => {
-      const xl = x.legs.map(({ id, ...l }) => l);
-      const xn = contractsPerLot(xl);
-      const xr = Math.max(x.risk, 1) + slipPerLot(xl) + xn * CFG.feePerContract * 2; // worst case includes the entry slippage
-      const costLot = valueLot(c.mkt, xl) + slipPerLot(xl); // + debit paid / - credit received, after slippage
-      return { choice: x, legs: xl, n: xn, riskLot: xr, costLot, targetLot: Bot.targetProfit({ t: x.t, cost: costLot, st: x.st }), lots: Math.min(CFG.maxLots, Math.floor(budget / xr) || oneLot(xr)) };
-    }).filter((z) => z.targetLot >= CFG.minTargetLot && !(CREDIT_ONLY.has(z.choice.t.id) && z.costLot >= 0));
-    if (!sized.length) {
-      state.sessions[key] = 'no-value';
-      log(`${HL[h]}: skipped — none of ${picked.list.length} conviction trade(s) had a target of $${CFG.minTargetLot}+ per lot (and a real credit, for credit spreads).`);
+    const s = screen(c, r, h, budget, room);
+    if (s.list.length && !s.quoted.length && !full) continue; // no live quotes at the moment: try again at the next check
+    const done = (status, takenId = null) => {
+      state.sessions[key] = status;
+      if (status === 'max-open') for (const x of r.ranked) if (!s.gate.has(x.t.id) || s.gate.get(x.t.id) === 'ranked-lower' || s.gate.get(x.t.id) === 'budget') s.gate.set(x.t.id, 'max-open');
+      recordDecision(decisionOf(c, r, s.gate, takenId, Date.now(), { status }));
+    };
+    if (full) { done('max-open'); continue; }
+    if (!s.list.length) {
+      const best = r.ranked[0];
+      log(`${HL[h]}: stood aside — best idea ${best?.t.name ?? '—'} had ${best?.sc.conf.length ?? 0} confluences (need ${CFG.rules.minConf}${CFG.rules.gammaVeto ? ', gamma veto on' : ''}${CFG.rules.wallVeto ? ', wall veto on' : ''}).`);
+      done('stood-aside');
       continue;
     }
-    const fit = sized.find((z) => z.lots >= 1);
-    if (!fit) {
-      state.sessions[key] = 'too-large';
-      log(`${HL[h]}: skipped — none of ${sized.length} conviction trade(s) fit the $${budget.toFixed(0)} risk budget (smallest needs $${Math.min(...sized.map((z) => z.riskLot)).toFixed(0)} per lot).`);
+    const top = s.sized[0];
+    if (top && s.gate.get(top.choice.t.id) === 'low-reward') log(`${HL[h]}: top pick ${top.choice.t.name} targets $${top.targetLot.toFixed(0)} on $${top.riskLot.toFixed(0)} risk (${(top.targetLot / top.riskLot * 100).toFixed(0)}%, under the ${(CFG.minReward * 100).toFixed(0)}% reward floor); passing on it.`);
+    if (!s.ok.length) {
+      log(`${HL[h]}: skipped — none of ${s.list.length} conviction trade(s) had a target of $${CFG.minTargetLot}+ per lot and ${(CFG.minReward * 100).toFixed(0)}%+ of its max loss (and a real credit, for credit spreads).`);
+      done('no-value');
       continue;
     }
-    const { choice, legs, n, riskLot, lots, costLot, targetLot } = fit;
-    if (fit !== sized[0]) log(`${HL[h]}: top pick ${sized[0].choice.t.name} needs $${sized[0].riskLot.toFixed(0)} per lot (over the $${budget.toFixed(0)} budget); taking the next conviction trade that fits.`);
+    if (!s.fit) {
+      log(`${HL[h]}: skipped — none of ${s.ok.length} conviction trade(s) fit the $${budget.toFixed(0)} risk budget (smallest needs $${Math.min(...s.ok.map((z) => z.riskLot)).toFixed(0)} per lot).`);
+      done('too-large');
+      continue;
+    }
+    const { choice, legs, n, riskLot, lots, costLot, targetLot } = s.fit;
+    if (s.fit !== s.ok[0]) log(`${HL[h]}: top pick ${s.ok[0].choice.t.name} needs $${s.ok[0].riskLot.toFixed(0)} per lot (over the $${budget.toFixed(0)} budget); taking the next conviction trade that fits.`);
     const fees = lots * n * CFG.feePerContract;
     const pos = {
       id: `${date}-${h}`, horizon: h, strat: choice.t.id, name: choice.t.name, bias: choice.t.bias, legs, lots,
       openedAt: Date.now(), openSpot: c.mkt.spot, chainTs: c.raw.timestamp, exp: choice.exp, expMs: Math.min(...legs.filter((l) => l.type !== 'S').map((l) => expiryMs(l.exp))),
       costLot, riskLot, maxProfitLot: choice.st.maxProfit, unlimitedUp: choice.st.unlimitedUp, entryFees: fees, ctxKey: choice.key,
-      conf: choice.sc.conf.map((s) => s.name), conflicts: choice.sc.conflict.map((s) => s.name), learned: choice.learned,
+      conf: choice.sc.conf.map((x) => x.name), conflicts: choice.sc.conflict.map((x) => x.name), learned: choice.learned,
       entry: choice.entry, bestPl: -fees, worstPl: -fees, // conditions at entry and the P/L range since, for the daily review
       targetLot, unrealized: -fees,
+      ...(choice.wall ? { watch: { wallVeto: choice.wall, alt: s.ok.find((z) => z.lots >= 1 && !z.choice.wall)?.choice.t.name ?? null } } : {}),
     };
     state.positions.push(pos);
-    state.sessions[key] = 'traded';
+    done('traded', choice.t.id);
     log(`${HL[h]}: OPEN ${lots}× ${pos.name} ${describeLegs(legs)} @ ${costLot >= 0 ? 'debit' : 'credit'} $${Math.abs(costLot / 100).toFixed(2)}/sh · max loss $${(riskLot * lots).toFixed(0)} · target +$${(pos.targetLot * lots).toFixed(0)} · ${pos.conf.length} confluences.`);
+    if (pos.watch) log(`${HL[h]}: watch-only wall veto would have blocked this trade (${pos.watch.wallVeto}; Location vs walls disagrees)${pos.watch.alt ? `; it would have taken ${pos.watch.alt} instead` : ' and stood aside'}.`);
   }
 }
 
@@ -251,8 +330,9 @@ function manage(c, canExit = true) {
     p.worstPl = Math.min(p.worstPl ?? p.unrealized, p.unrealized);
     p.markedAt = Date.now();
     p.markSpot = c.mkt.spot;
-    const probe = { t: { id: p.strat }, cost: p.costLot, st: { maxProfit: p.maxProfitLot, unlimitedUp: p.unlimitedUp }, risk: p.riskLot };
-    if (canExit && Bot.exitHit(probe, plLot, feesLot)) closePos(p, val - slipPerLot(p.legs), plLot > 0 ? 'profit target' : 'stop');
+    const probe = { t: { id: p.strat }, cost: p.costLot, st: { maxProfit: p.maxProfitLot, unlimitedUp: p.unlimitedUp }, risk: p.riskLot, horizon: p.horizon };
+    const why = canExit && Bot.exitHit(probe, plLot, feesLot, (Date.now() - p.openedAt) / (p.expMs - p.openedAt));
+    if (why) closePos(p, val - slipPerLot(p.legs), why === 'target' ? 'profit target' : why === 'stop' ? 'stop' : 'time exit');
   }
 }
 
@@ -316,6 +396,8 @@ export async function tick(force = false) {
     try { save(); } catch (x) { console.error(`[paper] Could not save: ${x.message}`); }
   } finally { busy = false; }
 }
+
+export function persist() { save(); } // the learner updates the bot's memory after the close, when no tick saves it
 
 export function snapshot() {
   return { cfg: CFG, state, equity: equityNow(), openRisk: openRisk(), now: Date.now(), et: et() };

@@ -366,11 +366,36 @@ export function scoreTemplate(t, signals) {
   return { conf, conflict, neutral, net: conf.length - conflict.length };
 }
 
+// How the watch-only signals would have voted on a template, had they counted (for the learner's evidence).
+export function watchVotes(t, signals) {
+  const conf = [], conflict = [];
+  for (const s of signals) {
+    if (!s.watch) continue;
+    const v = (s.raw[t.bias] || 0) + (t.vol !== 'flat' ? s.vol[t.vol] || 0 : 0);
+    if (v >= 0.5) conf.push(s.id); else if (v <= -0.5) conflict.push(s.id);
+  }
+  return { conf, conflict };
+}
+
 // Conviction rules. Gamma is the main truth: a trade the gamma regime argues against is vetoed.
 // rules: { minConf, maxConflicts, gammaVeto }
 export function qualifies(sc, rules) {
   if (rules.gammaVeto && sc.conflict.some((s) => s.id === 'regime')) return false;
   return sc.conf.length >= rules.minConf && sc.conflict.length <= rules.maxConflicts && sc.net > 0;
+}
+
+// Wall veto (WATCH-ONLY: flagged and logged, never blocks a trade yet). A directional trade whose short strikes sit beyond
+// the nearest wall in its direction needs price to break that wall; when "Location vs walls" also argues against it,
+// it is flagged. Added after the Dec 9 daily call butterfly (733 center over the 728 call wall) was stopped out. Turn it
+// into a real veto only once the flagged trades keep losing (tally in the daily review; `wall` in backtest trades).
+export function wallVeto(t, legs, lv, sc, S) {
+  if (!sc.conflict.some((s) => s.id === 'walls')) return null;
+  const cw = lv?.levels.CW?.price, pw = lv?.levels.PW?.price;
+  const shorts = legs.filter((l) => l.action === 'sell' && l.type !== 'S').map((l) => l.k);
+  if (!shorts.length) return null;
+  if (t.bias === 'bull' && cw && S < cw && Math.max(...shorts) > cw) return `needs a break above the ${cw} call wall`;
+  if (t.bias === 'bear' && pw && S > pw && Math.min(...shorts) < pw) return `needs a break below the ${pw} put wall`;
+  return null;
 }
 
 // Lean of the signals for one horizon: which thesis has the most support.

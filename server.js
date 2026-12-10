@@ -25,6 +25,7 @@ import { startArchive } from './archive.mjs';
 import { startFlow } from './flow.mjs';
 import { startRanker } from './ranker.mjs';
 import { startReview } from './review.mjs';
+import { startLearner } from './learner.mjs';
 import { startBounce } from './bounce.mjs';
 import { makeQuant } from './quant.mjs';
 import { startQuantCompare } from './quantcompare.mjs';
@@ -251,6 +252,7 @@ async function handle(req, res) {
       return sendJson(res, 200, await cached(`rank:${q.src}:${q.win}:${q.min}`, 10 * 60_000, () => ranker.report(q)));
     }
     if (url.pathname === '/api/reviews') return sendJson(res, review ? 200 : 503, review ? review.status() : { error: 'The daily review needs the paper trader.' });
+    if (url.pathname === '/api/learning') return sendJson(res, learner ? 200 : 503, learner ? learner.status() : { error: 'Learning needs the paper trader.' });
     if (url.pathname === '/api/paper') {
       if (!trader) return sendJson(res, 503, { error: 'Paper trader is starting' });
       return sendJson(res, 200, trader.snapshot());
@@ -311,6 +313,7 @@ const getHistory = async (s, minutes = 15) => { if (!useSchwab()) throw new Erro
 let ranker = startRanker({ dir: DATA_DIR, getCandles: cachedCandles, getHistory });
 const bounce = startBounce({ getCandles: cachedCandles, getHistory, getFlowDays: flow.days, getLog: () => ranker.log() });
 let review = null; // daily session review, needs the paper account
+let learner = null; // post-session learning, needs the paper trader
 
 // Paper trader: runs the bot on a fake $10,000 account while this server is running.
 let trader = null;
@@ -327,6 +330,7 @@ function startTrader() {
       });
       ranker = startRanker({ dir: DATA_DIR, getCandles: cachedCandles, getHistory, getContext: trader.context });
       review = startReview({ dir: DATA_DIR, getCandles: cachedCandles, getAccount: () => { const s = trader.snapshot(); return { state: s.state, cfg: s.cfg }; }, getLog: ranker.log });
+      learner = startLearner({ dir: DATA_DIR, getCandles: cachedCandles, trader: m });
       console.log(`Paper trader running (state in ${path.join(DATA_DIR, 'paper-account.json')}). Keep this running during market hours.`);
     })
     .catch((e) => {

@@ -8,7 +8,7 @@
 //  4. Outcomes update a Beta posterior (win rate) and expectancy per (context, strategy) stored in localStorage.
 //  5. Paper trades you take are scored on the real closing price at expiration and fed back with higher weight.
 //  Thompson sampling over the posteriors picks the sample trades, so the bot keeps exploring.
-import { rng, fmt, dte, expiryMs, fmtExp } from './math.js';
+import { rng, fmt, dte, expiryMs, fmtExp, clock } from './math.js';
 import { makeLeg, sigmaMove, positionAt, strategyStats, netCost, describeLegs, firstExpiryMs, laterExp } from './strategies.js';
 import { nearestStrike, loadCandles } from './data.js';
 
@@ -297,23 +297,52 @@ export const TEMPLATES = [
 // the max payoff for butterflies / flyagonals / debit spreads, the debit for unlimited long-vol trades.
 // Targets are measured after round-trip fees.
 // Butterflies rarely get near max profit before expiration, so the fly family has its own (lower) target.
-export const EXIT = { tp: 0.5, flyTp: 0.2, creditSl: 2, debitSl: 0.5, flySl: 0.6 };
-export function targetProfit(c) {
-  const tp = FLY_FAMILY.has(c.t.id) ? EXIT.flyTp : EXIT.tp;
+// `profiles: true` uses the per-strategy holding plans in PROFILES; false uses the flat tp / flyTp targets below
+// (the app's target selects switch to the flat targets for what-if tests).
+export const EXIT = { tp: 0.5, flyTp: 0.2, creditSl: 2, debitSl: 0.5, flySl: 0.6, profiles: true };
+
+// Holding plan per strategy family (and, where the backtest disagreed by horizon, per horizon). Spreads differ a lot in
+// reward per dollar of risk, so each family gets its own:
+//   tp       profit target, a fraction of max profit (credit for credit trades, debit for unlimited long-vol trades)
+//   sl       stop: a multiple of the credit (credit trades, capped at max loss) or a fraction of the debit; null = no stop
+//   timeExit close at the next check once this share of the time from entry to expiration has passed; null = hold
+//   by       per-horizon overrides ({ daily: {...} })
+// Picked from scripts/exit-grid.mjs on Nov 10 - Dec 9 2026 (21 sessions, proxy gamma, model prices): 0DTE premium selling
+// lost under every plan tested, while weekly / monthly premium trades did best taken off halfway to expiration.
+// Rerun the grid as real trades build up.
+export const PROFILES = {
+  creditVert: { label: 'Credit spreads', ids: ['bps_pw', 'bcs_cw'], tp: 0.5, sl: 1.5, timeExit: 0.5, by: { daily: { sl: 2, timeExit: null } } },
+  condor: { label: 'Iron condors / iron fly', ids: ['ic_walls', 'ic_em', 'ifly_p1'], tp: 0.3, sl: 2, timeExit: 0.5, by: { daily: { tp: 0.5, timeExit: null } } },
+  bwb: { label: 'Broken-wing butterflies', ids: ['bwb_put', 'cbwb_cw'], tp: 0.5, sl: null, timeExit: 0.5 },
+  fly: { label: 'Butterflies', ids: ['fly_p1', 'cfly_up', 'pfly_down', 'fly_mp'], tp: 0.3, sl: 0.8, timeExit: 0.5, by: { daily: { timeExit: 0.75 } } },
+  flyag: { label: 'Flyagonals', ids: ['flyag_call', 'flyag_put', 'flyag_p1'], tp: 0.3, sl: 0.8, timeExit: null },
+  debitVert: { label: 'Debit spreads', ids: ['call_debit', 'put_debit'], tp: 1, sl: 0.4, timeExit: 0.9 },
+  longVol: { label: 'Straddles / strangles / calendar', ids: ['straddle', 'strangle', 'cal_p1'], tp: 0.3, sl: 0.8, timeExit: null },
+};
+const PROFILE_OF = new Map(Object.entries(PROFILES).flatMap(([k, p]) => p.ids.map((id) => [id, k])));
+export const profileKey = (id) => PROFILE_OF.get(id);
+export function exitPlan(id, cost, horizon) {
+  if (EXIT.profiles && PROFILE_OF.has(id)) { const p = PROFILES[PROFILE_OF.get(id)]; return { ...p, ...(p.by?.[horizon] || {}) }; }
+  const fly = FLY_FAMILY.has(id);
+  return { tp: fly ? EXIT.flyTp : EXIT.tp, sl: cost < 0 ? EXIT.creditSl : fly ? EXIT.flySl : EXIT.debitSl, timeExit: null };
+}
+export function targetProfit(c, tp = exitPlan(c.t.id, c.cost, c.horizon).tp) {
   if (c.cost < 0) return tp * -c.cost;
   if (c.st.unlimitedUp) return tp * c.cost;
   return tp * c.st.maxProfit;
 }
-export function exitHit(c, pl, fees) {
-  if (pl - fees >= targetProfit(c)) return true;
-  if (c.cost < 0) return pl <= -Math.min(EXIT.creditSl * -c.cost, c.risk);
-  return pl <= -(FLY_FAMILY.has(c.t.id) ? EXIT.flySl : EXIT.debitSl) * c.cost;
+// elapsed = share of the time from entry to expiration that has passed (0..1); omit it to skip the time exit
+export function exitHit(c, pl, fees, elapsed, x = exitPlan(c.t.id, c.cost, c.horizon)) {
+  if (pl - fees >= targetProfit(c, x.tp)) return 'target';
+  if (x.sl != null && (c.cost < 0 ? pl <= -Math.min(x.sl * -c.cost, c.risk) : pl <= -x.sl * c.cost)) return 'stop';
+  if (x.timeExit != null && elapsed != null && elapsed >= x.timeExit) return 'time';
+  return false;
 }
 
 export const FLY_FAMILY = new Set(['fly_p1', 'ifly_p1', 'cfly_up', 'pfly_down', 'bwb_put', 'fly_mp', 'cbwb_cw', 'flyag_call', 'flyag_put', 'flyag_p1']);
 
 export function horizonExp(mkt, horizon) {
-  const now = Date.now();
+  const now = clock();
   const live = mkt.exps.filter((e) => dte(e, now) > 0.1);
   if (horizon === 'daily') return live[0];
   const target = horizon === 'weekly' ? 7 : 30;
@@ -368,7 +397,7 @@ function simulateEpisode(r, env, cands, mgmt) {
       cands.forEach((c, j) => {
         if (!open[j]) return;
         const pl = positionAt(c.legs, S, t).pl;
-        const hit = exitHit(c, pl, c.contracts * FEES_PER_CONTRACT); // targets measured after fees
+        const hit = exitHit(c, pl, c.contracts * FEES_PER_CONTRACT, i / steps); // targets measured after fees
         if (hit) { open[j] = false; result[j] = pl; }
       });
     }
@@ -402,7 +431,7 @@ export function learnFrom(ctxKey, stratId, pl, risk, w) {
 export async function train(mkt, lv, horizon, episodes, p, mgmt, onProgress) {
   const exp = horizonExp(mkt, horizon);
   const ctx = marketContext(lv, horizon);
-  const cands = buildTemplates(mkt, lv, exp).map((c) => ({ ...c, contracts: c.legs.reduce((s, l) => s + (l.type === 'S' ? 0 : l.qty), 0) }));
+  const cands = buildTemplates(mkt, lv, exp).map((c) => ({ ...c, horizon, contracts: c.legs.reduce((s, l) => s + (l.type === 'S' ? 0 : l.qty), 0) }));
   const env = {
     S0: mkt.spot, tStart: Date.now(), tEnd: expiryMs(exp), iv: mkt.byExp.get(exp).atmIv,
     // intraday: price is pulled toward both P1 and session VWAP

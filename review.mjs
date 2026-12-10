@@ -78,6 +78,19 @@ export function signalCard(rows, names, daily) {
   return [...by.values()].map((x) => ({ ...x, pts: x.pts / x.n })).sort((a, b) => b.right / b.n - a.right / a.n || b.n - a.n);
 }
 
+// Watch-only wall veto (confluence.js wallVeto): flagged at entry from now on; older trades are re-checked from the
+// conflicts, legs and walls saved at entry, so the tally starts with the full history.
+export function wallFlag(p) {
+  if (p.watch) return p.watch.wallVeto || null;
+  if (!p.entry || !p.conflicts?.includes('Location vs walls')) return null;
+  const shorts = p.legs.filter((l) => l.action === 'sell' && l.type !== 'S').map((l) => l.k);
+  if (!shorts.length) return null;
+  const { cw, pw } = p.entry, S = p.openSpot;
+  if (p.bias === 'bull' && cw && S < cw && Math.max(...shorts) > cw) return `needs a break above the ${cw} call wall`;
+  if (p.bias === 'bear' && pw && S > pw && Math.min(...shorts) < pw) return `needs a break below the ${pw} put wall`;
+  return null;
+}
+
 export function buildReview(date, { state, cfg, days, i, daily, vix, log, flowCount, gammaCount, late }) {
   const checks = state.equity.filter((e) => { const x = et(e.t); return x.date === date && x.hm >= 570 && x.hm < 960; });
   const checked = new Set(state.equity.filter((e) => { const x = et(e.t); return x.hm >= 570 && x.hm < 960; }).map((e) => et(e.t).date));
@@ -99,6 +112,9 @@ export function buildReview(date, { state, cfg, days, i, daily, vix, log, flowCo
   if (r.notTraded.some((m) => /15-min delayed/.test(m))) r.wrong.push('Intraday trading was paused: option data was delayed.');
   if (r.notTraded.some((m) => /risk budget/.test(m) && /skipped/.test(m))) r.wrong.push('A conviction trade was skipped because it was too big for the risk budget.');
   for (const t of trades) (t.pl >= 0 ? r.right : r.wrong).push(`${t.name}: ${usd(t.pl)}. ${t.cause}.`);
+  const flagged = state.closed.filter((p) => et(p.closedAt).date <= date && wallFlag(p));
+  r.watch = flagged.length ? [`Wall veto (watch-only) has flagged ${flagged.length} closed trade${flagged.length > 1 ? 's' : ''}: ${flagged.filter((p) => p.pl < 0).length} lost, net ${usd(flagged.reduce((a, p) => a + p.pl, 0))}. Blocking them would ${flagged.reduce((a, p) => a + p.pl, 0) < 0 ? 'have helped' : 'have cost money'} so far.`,
+    ...state.closed.filter((p) => et(p.closedAt).date === date && wallFlag(p)).map((p) => `Today it flagged ${p.name} (${wallFlag(p)}): ${usd(p.pl)}.`)] : [];
   for (const x of r.signals.filter((y) => y.n >= 4)) {
     if (x.right / x.n >= 0.8) r.right.push(`${x.name} (${x.thesis}) was right on ${x.right} of ${x.n} snapshots.`);
     if (x.right / x.n <= 0.2) r.wrong.push(`${x.name} (${x.thesis}) was right on only ${x.right} of ${x.n} snapshots.`);

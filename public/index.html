@@ -252,10 +252,10 @@
             <select id="botMgmt" class="sel"><option value="hold">Hold to expiration</option><option value="managed" selected>Profit target + stop</option></select>
           </label>
           <label title="Credit spreads: % of the credit. Debit spreads: % of max profit. Straddles/strangles: % of the debit.">Profit target · spreads
-            <select id="tpSpread" class="sel tp-spread"><option value="0.2">20%</option><option value="0.25">25%</option><option value="0.3">30%</option><option value="0.35">35%</option><option value="0.4">40%</option><option value="0.45">45%</option><option value="0.5" selected>50%</option></select>
+            <select id="tpSpread" class="sel tp-spread"><option value="plan" selected>Per strategy</option><option value="0.2">20%</option><option value="0.25">25%</option><option value="0.3">30%</option><option value="0.35">35%</option><option value="0.4">40%</option><option value="0.45">45%</option><option value="0.5">50%</option></select>
           </label>
           <label title="Butterflies, broken-wing flies and flyagonals: % of the fly's max profit">Profit target · butterflies
-            <select id="tpFly" class="sel tp-fly"><option value="0.2" selected>20%</option><option value="0.25">25%</option><option value="0.3">30%</option><option value="0.35">35%</option><option value="0.4">40%</option><option value="0.45">45%</option><option value="0.5">50%</option></select>
+            <select id="tpFly" class="sel tp-fly"><option value="plan" selected>Per strategy</option><option value="0.2">20%</option><option value="0.25">25%</option><option value="0.3">30%</option><option value="0.35">35%</option><option value="0.4">40%</option><option value="0.45">45%</option><option value="0.5">50%</option></select>
           </label>
           <label>Rank by
             <select id="botRank" class="sel"><option value="win">Win rate</option><option value="ev">Expectancy per $ risk</option><option value="blend" selected>Blend</option></select>
@@ -366,8 +366,8 @@
         <h2>Proxy backtest · last month <span class="hint" id="btWindow"></span></h2>
         <div class="btn-row">
           <select id="btMgmt" class="sel"><option value="managed" selected>Profit target + stop</option><option value="hold">Hold to expiration</option></select>
-          <label class="chk" title="Credit spreads: % of credit; debit spreads: % of max profit">Target · spreads <select id="btTpSpread" class="sel sm tp-spread"><option value="0.2">20%</option><option value="0.25">25%</option><option value="0.3">30%</option><option value="0.35">35%</option><option value="0.4">40%</option><option value="0.45">45%</option><option value="0.5" selected>50%</option></select></label>
-          <label class="chk" title="Butterflies and flyagonals: % of max profit">Target · flies <select id="btTpFly" class="sel sm tp-fly"><option value="0.2" selected>20%</option><option value="0.25">25%</option><option value="0.3">30%</option><option value="0.35">35%</option><option value="0.4">40%</option><option value="0.45">45%</option><option value="0.5">50%</option></select></label>
+          <label class="chk" title="Credit spreads: % of credit; debit spreads: % of max profit">Target · spreads <select id="btTpSpread" class="sel sm tp-spread"><option value="plan" selected>Per strategy</option><option value="0.2">20%</option><option value="0.25">25%</option><option value="0.3">30%</option><option value="0.35">35%</option><option value="0.4">40%</option><option value="0.45">45%</option><option value="0.5">50%</option></select></label>
+          <label class="chk" title="Butterflies and flyagonals: % of max profit">Target · flies <select id="btTpFly" class="sel sm tp-fly"><option value="plan" selected>Per strategy</option><option value="0.2">20%</option><option value="0.25">25%</option><option value="0.3">30%</option><option value="0.35">35%</option><option value="0.4">40%</option><option value="0.45">45%</option><option value="0.5">50%</option></select></label>
           <label class="chk" title="Ranking bonus for the butterfly family (same setting as the AI Trade Bot tab)">Fly preference <input type="number" id="btFlyPref" min="0" max="0.6" step="0.05" value="0.3" style="width:58px" /></label>
           <label class="chk">Min confluences <input type="number" id="btMinConf" min="1" max="10" value="6" style="width:52px" /></label>
           <label class="chk">Max conflicts <select id="btMaxConfl" class="sel sm"><option value="99" selected>Any</option><option value="2">2</option><option value="1">1</option><option value="0">0</option></select></label>
@@ -449,6 +449,12 @@
       <div class="card-head"><h2>Patterns across sessions <span class="hint" id="rvHint"></span></h2></div>
       <div class="table-wrap"><table class="tbl num" id="rvCauses"></table></div>
       <div class="table-wrap tall"><table class="tbl num" id="rvSigs"></table></div>
+    </section>
+    <section class="card">
+      <div class="card-head wrap"><h2>Bot learning <span class="hint">after each session the bot replays every trade it considered on the archived chains, finds the gaps and tunes itself · 5:10 PM ET</span></h2><select id="lnDay" class="sel sm" title="Session"></select></div>
+      <div id="lnBody" class="read"></div>
+      <div class="table-wrap"><table class="tbl" id="lnChanges"></table></div>
+      <div class="table-wrap tall"><table class="tbl" id="lnIdeas"></table></div>
     </section>
     <section class="card">
       <div class="card-head"><h2>Open positions</h2></div>
