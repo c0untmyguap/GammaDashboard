@@ -597,7 +597,7 @@ function botEnv(h) {
   const rv = h === 'daily' ? (A.ip?.rvIntraday || A.rv5) : h === 'weekly' ? avg(A.rv5, A.rv20) : A.rv20;
   const sm = A.mkt.spot * iv.atm * Math.sqrt(Math.max(yearsTo(exp), 1 / 365));
   const idx = { ...(A.idx || {}), map: A.idx?.spx && A.mkt.symbol === 'SPY' ? A.mkt.spot / A.idx.spx.spot : null };
-  return { S: A.mkt.spot, horizon: h, lv, all: A.results, ip: A.ip, iv, rv, rsiD: A.rsiD, vix: A.vix, mem: A.memStats, sm, exp, idx, symbol: A.mkt.symbol, flow: A.flow, quant: A.quant };
+  return { S: A.mkt.spot, horizon: h, lv, all: A.results, ip: A.ip, iv, rv, rsiD: A.rsiD, vix: A.vix, mem: A.memStats, sm, exp, idx, symbol: A.mkt.symbol, flow: A.flow, quant: A.quant, mkt: A.mkt };
 }
 
 function quantRead() {
@@ -1162,16 +1162,29 @@ async function loadLearning() {
 }
 function renderLearning() {
   const L = A.learning, j = L?.journal.find((x) => x.date === $('lnDay').value);
-  $('lnChanges').innerHTML = ''; $('lnIdeas').innerHTML = '';
+  $('lnChanges').innerHTML = ''; $('lnIdeas').innerHTML = ''; $('lnRanges').innerHTML = ''; $('lnCombos').innerHTML = '';
   if (!L) { $('lnBody').innerHTML = '<p class="hint">Learning unavailable. Restart the server to turn it on.</p>'; return; }
   const list = (t, a, cls = '') => (a?.length ? `<p><b class="${cls}">${t}</b></p><ul>${a.map((x) => `<li>${x}</li>`).join('')}</ul>` : '');
   const ov = L.overrides, active = [...ov.count.map((x) => `counting ${x}`), ...ov.watch.map((x) => `${x} watch-only`), ...(ov.wallVeto ? ['wall veto enforced'] : []),
-    ...Object.entries(ov.bias).map(([k, v]) => `rank ${k} ${v > 0 ? '+' : ''}${v}`), ...Object.entries(ov.exits).flatMap(([f, hs]) => Object.entries(hs).map(([h, x]) => `${f} ${h} exit ${Object.entries(x).map(([k, v]) => `${k} ${v}`).join(', ')}`))];
+    ...Object.entries(ov.bias).map(([k, v]) => `rank ${k} ${v > 0 ? '+' : ''}${v}`), ...Object.entries(ov.exits).flatMap(([f, hs]) => Object.entries(hs).map(([h, x]) => `${f} ${h} exit ${Object.entries(x).map(([k, v]) => `${k} ${v}`).join(', ')}`)),
+    ...Object.entries(ov.conf || {}).map(([k, v]) => `${k} confluences ${v.lo}${v.hi ? `–${v.hi}` : '+'}`)];
   $('lnBody').innerHTML = `<p>${L.msg} <span class="hint">${L.outcomes.resolved.toLocaleString()} of ${L.outcomes.total.toLocaleString()} candidates resolved.</span></p>
-    <p>Active changes from learning: ${active.length ? `<b>${active.join(' · ')}</b>` : 'none yet'}. <span class="hint">Changes need ${L.cfg.minN}+ sessions of evidence. Never changed automatically: gamma signals, the 6-confluence rule, gamma veto, sizing and the reward floor.</span></p>
+    <p>Active changes from learning: ${active.length ? `<b>${active.join(' · ')}</b>` : 'none yet'}. <span class="hint">Changes need ${L.cfg.minN}+ trading days of evidence. Confluence minimums can move per strategy and horizon (${L.cfg.conf.lo[0]}–${L.cfg.conf.lo[1]}, default ${L.cfg.conf.def}). Never changed automatically: gamma signals, gamma veto, sizing and the reward floor.</span></p>
     ${j ? `${list('Decision gaps', j.gaps)}${list('Lessons', j.lessons)}${list('Changes applied', j.applied, 'pos')}${list('Changes reverted', j.reverted, 'neg')}${list('Kept after probation', j.kept, 'pos')}${list('Recognized old ideas', j.recognized, 'pos')}${list('Ideas on watch', j.proposals)}` : '<p class="hint">No learning pass yet.</p>'}`;
-  if (L.changes.length) $('lnChanges').innerHTML = `<thead><tr><th>Date</th><th class="left">Change</th><th>Evidence</th><th>Status</th></tr></thead><tbody>${L.changes.map((c) => `<tr><td>${c.date}</td><td class="left">${c.desc}</td><td>${fmt.signed(c.evidence.effect * 100, 0)}% · t ${c.evidence.t.toFixed(1)} · ${c.evidence.n} sess.</td><td>${c.status}${c.post ? ` (${fmt.signed(c.post.effect * 100, 0)}% over ${c.post.n})` : ''}${c.retired ? ' · retired' : ''}</td></tr>`).join('')}</tbody>`;
-  if (L.ideas.length) $('lnIdeas').innerHTML = `<thead><tr><th class="left">Idea (memory)</th><th>First seen</th><th>Times seen</th><th>Last evidence</th><th>Status</th></tr></thead><tbody>${L.ideas.map((i) => { const h = i.history.at(-1); return `<tr><td class="left">${i.desc}</td><td>${i.firstSeen}</td><td>${i.history.length}</td><td>${fmt.signed(h.effect * 100, 0)}% · t ${h.t} · ${h.n} sess.</td><td>${i.status}${i.reverts ? ` · reverted ${i.reverts}×` : ''}</td></tr>`; }).join('')}</tbody>`;
+  if (L.changes.length) $('lnChanges').innerHTML = `<thead><tr><th>Date</th><th class="left">Change</th><th>Evidence</th><th>Status</th></tr></thead><tbody>${L.changes.map((c) => `<tr><td>${c.date}</td><td class="left">${c.desc}</td><td>${fmt.signed(c.evidence.effect * 100, 0)}% · t ${c.evidence.t.toFixed(1)} · ${c.evidence.n} days</td><td>${c.status}${c.post ? ` (${fmt.signed(c.post.effect * 100, 0)}% over ${c.post.n})` : ''}${c.retired ? ' · retired' : ''}</td></tr>`).join('')}</tbody>`;
+  const R = (j || L.journal[0])?.ranges;
+  if (R && Object.keys(R).length) {
+    const cell = (b) => (b ? `<td class="${b.avgRor >= 0 ? 'pos' : 'neg'}" title="${b.days} day(s), target hit ${fmt.pct(b.hitTarget, 0)}">${fmt.signed(b.avgRor * 100, 0)}%<span class="hint"> ${b.days}d · ${fmt.pct(b.hitTarget, 0)}</span></td>` : '<td class="hint">–</td>');
+    const rg = (x) => (x ? `${x.lo}${x.hi ? `–${x.hi}` : '+'}` : '–');
+    $('lnRanges').innerHTML = `<thead><tr><th class="left">Strategy · horizon</th>${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((k) => `<th>${k === 9 ? '9+' : k}</th>`).join('')}<th>Best range so far</th><th>In use</th></tr></thead><tbody>${Object.entries(R).map(([k, v]) => `<tr><td class="left">${k}</td>${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((c) => cell(v.by[c])).join('')}<td>${v.best ? `${rg(v.best)} · ${fmt.signed(v.best.avgRor * 100, 0)}% · t ${v.best.t} · ${v.best.days}d` : '<span class="hint">too few days</span>'}</td><td>${rg(v.current)}</td></tr>`).join('')}</tbody>`;
+  }
+  const C = (j || L.journal[0])?.combos;
+  if (C) {
+    const nm = (id) => L.names?.[id] || id, rows = [...C.proven, ...C.top.filter((x) => !x.proven)].slice(0, 25);
+    $('lnCombosHint').textContent = `Signal combinations: signals (counted or watch-only) that backed the same thesis together. ${C.tested} combinations with 4+ days tested; ranked by the win rate we can be fairly sure of (lower bound). "Proven" needs ${L.cfg.minN}+ days, a strict lower bound of 55%, both halves of the history at 55%+ and a positive return. Report only: nothing here changes trading.`;
+    if (rows.length) $('lnCombos').innerHTML = `<thead><tr><th class="left">Combination</th><th>Thesis</th><th>Days</th><th>Trades</th><th>Made money</th><th>Sure of at least</th><th>Earlier / later half</th><th>Target hit</th><th>Avg return on risk</th><th>Best strategy</th><th>Status</th></tr></thead><tbody>${rows.map((c) => `<tr><td class="left" style="white-space:normal;min-width:240px">${c.sigs.map(nm).join(' + ')}${c.same?.length ? `<span class="hint"> (+${c.same.length} equivalent)</span>` : ''}</td><td>${c.bias}</td><td>${c.days}</td><td>${c.trades}</td><td>${fmt.pct(c.win, 0)}</td><td><b>${fmt.pct(c.strength, 0)}</b></td><td>${c.halves.map((v) => fmt.pct(v, 0)).join(' / ')}</td><td>${fmt.pct(c.hitTarget, 0)}</td><td class="${c.avgRor >= 0 ? 'pos' : 'neg'}">${fmt.signed(c.avgRor * 100, 0)}%</td><td>${c.bestFam ? `${c.bestFam.fam} ${fmt.signed(c.bestFam.avgRor * 100, 0)}%` : '–'}</td><td>${c.proven ? '<b class="pos">proven</b>' : `building ${c.days}/${L.cfg.minN} days`}</td></tr>`).join('')}</tbody>`;
+  }
+  if (L.ideas.length) $('lnIdeas').innerHTML = `<thead><tr><th class="left">Idea (memory)</th><th>First seen</th><th>Times seen</th><th>Last evidence</th><th>Status</th></tr></thead><tbody>${L.ideas.map((i) => { const h = i.history.at(-1); return `<tr><td class="left">${i.desc}</td><td>${i.firstSeen}</td><td>${i.history.length}</td><td>${fmt.signed(h.effect * 100, 0)}% · t ${h.t} · ${h.n} days</td><td>${i.status}${i.reverts ? ` · reverted ${i.reverts}×` : ''}</td></tr>`; }).join('')}</tbody>`;
 }
 
 async function loadReviews() {

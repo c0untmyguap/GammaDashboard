@@ -9,11 +9,14 @@ import { positionAt, netCost } from './strategies.js';
 import { yearsTo, clock } from './math.js';
 import { LEVEL_DEFS } from './levels.js';
 import { flowSignals } from './flow.js';
+import { extraSignals } from './extra.js';
 
 // Watch-only signals: shown, logged and ranked, but they never count for or against a trade. To let the bot use one,
 // delete its id here once the confluence ranker shows it holds up. avwap and vtrend are here because they overlap
 // session VWAP: the three used to count as three confluences for what is mostly one reading.
-export const WATCH = new Set(['avwap', 'vtrend', 'orb', 'pday', 'gap', 'vixday', 'rsi', 'gagree', 'dgex', 'emzone', 'nextg']);
+export const WATCH = new Set(['avwap', 'vtrend', 'orb', 'pday', 'gap', 'vixday', 'rsi', 'gagree', 'dgex', 'emzone', 'nextg',
+  // added for the learner to test (extra.js)
+  'wallmig', 'gstr', 'odte', 'fresh', 'charm', 'vanna', 'skewchg', 'fnext', 'pcvol', 'emused', 'qrel', 'rvol', 'cal']);
 
 const H = { daily: 'Intraday', weekly: 'Weekly', monthly: 'Monthly' };
 const lbl = (id) => LEVEL_DEFS.find((d) => d.id === id)?.label || id;
@@ -227,7 +230,7 @@ export function buildSignals(env) {
   }
   out.push(s);
 
-  out.push(...priceSignals(env), ...gammaWatch(env), ...quantSignals(env));
+  out.push(...priceSignals(env), ...gammaWatch(env), ...quantSignals(env), ...extraSignals(env));
   for (const x of out) if (WATCH.has(x.id) && !x.na) { x.raw = x.dir; x.dir = {}; x.na = true; x.watch = true; x.detail += ' Watching only: not counted.'; }
 
   // SPX intraday flow (P/C divergence, AG/NG shifts, power strike); each is n/a until its own results earn a vote

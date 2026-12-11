@@ -32,6 +32,7 @@ export const CFG = {
   entryUntil: { daily: 13 * 60 + 30, weekly: 15 * 60, monthly: 15 * 60 },
   rules: { minConf: 6, maxConflicts: 99, gammaVeto: true, wallVeto: false }, // wallVeto: only the learner turns it on, on evidence
   familyBias: {}, // rank nudges per "family horizon", set by the learner (learner.mjs)
+  confBy: {}, // confluence range { lo, hi } per "family horizon", set by the learner; default rules.minConf and no ceiling
   flyPref: 0.3,
   exit: { profiles: true }, // per-strategy holding plans: Bot.PROFILES (target, stop, time exit per family and horizon)
   minReward: 0.2, // skip trades whose profit target is under 20% of their max loss (backtest: those averaged ~0% return on risk)
@@ -107,7 +108,7 @@ const openRisk = () => state.positions.reduce((a, p) => a + p.riskLot * p.lots, 
 // ---------- market context ----------
 // gather() fetches (async); assemble() is pure and follows the math.js clock, so the learner can rebuild a past
 // decision from archived chains with withClock(). `src` defaults to the live data feeds.
-async function gather(src = ctx) {
+export async function gather(src = ctx) {
   const soft = (p) => (p ? p.catch(() => null) : null);
   const raw = await src.getChain(CFG.symbol);
   const [i5, d1, vx] = await Promise.all([soft(src.getCandles(CFG.symbol, '5m')), soft(src.getCandles(CFG.symbol, '1d')), soft(src.getCandles('^VIX', '1d'))]);
@@ -115,7 +116,9 @@ async function gather(src = ctx) {
   const quant = ip0 && src.getQuant ? await soft(src.getQuant(CFG.symbol, ip0.sessionDate)) : null;
   // index gamma: SPX (big-money hedging), /ES = SPX + basis, QQQ (tech)
   const [spx, es, qqq] = await Promise.all(['SPX', 'ES', 'QQQ'].map((s) => (src.getGamma ? soft(src.getGamma(s)) : null)));
-  return { raw, i5, d1, vx, quant, spx, es, qqq, flow: src.getFlow?.() ?? null };
+  const day = ip0?.sessionDate || String(raw.quote?.last_trade_time || '').slice(0, 10) || null;
+  const prior = day && src.getPrior ? await soft(Promise.resolve().then(() => src.getPrior(CFG.symbol, day))) : null; // archived prior sessions (prior.mjs)
+  return { raw, i5, d1, vx, quant, spx, es, qqq, prior, flow: src.getFlow?.() ?? null };
 }
 export function assemble(b) {
   const { raw, i5, d1, vx, quant, spx, es, qqq } = b;
@@ -136,7 +139,7 @@ export function assemble(b) {
     const iv = ivProfile(mkt, exp);
     const rv = h === 'daily' ? (ip?.rvIntraday || rv5) : h === 'weekly' ? ((rv5 || 0) + (rv20 || 0)) / 2 || null : rv20;
     const sm = mkt.spot * iv.atm * Math.sqrt(Math.max(yearsTo(exp), 1 / 365));
-    return { S: mkt.spot, horizon: h, lv, all: results, ip, iv, rv, rsiD, vix, mem: null, sm, exp, idx, symbol: CFG.symbol, flow: b.flow, quant };
+    return { S: mkt.spot, horizon: h, lv, all: results, ip, iv, rv, rsiD, vix, mem: null, sm, exp, idx, symbol: CFG.symbol, flow: b.flow, quant, mkt, prior: b.prior, bars: i5 };
   };
   return { raw, mkt, results, ip, d1, env, idx };
 }
@@ -154,8 +157,9 @@ export function rankAll(c, h) {
     const cell = Bot.brain.post[key]?.[x.t.id];
     const learned = cell && cell.w ? cell.a / (cell.a + cell.b) : 0.5;
     const wall = wallVeto(x.t, x.legs, e.lv, sc, c.mkt.spot); // watch-only unless the learner turned rules.wallVeto on
-    const conviction = qualifies(sc, CFG.rules) && !(CFG.rules.wallVeto && wall);
     const fam = Bot.profileKey(x.t.id);
+    const range = CFG.confBy[`${fam} ${h}`]; // confluence range learned for this strategy family and horizon
+    const conviction = qualifies(sc, range ? { ...CFG.rules, minConf: range.lo } : CFG.rules) && !(range?.hi && sc.conf.length > range.hi) && !(CFG.rules.wallVeto && wall);
     const rank = (conviction ? 10 : 0) + learned * (1 + 0.15 * sc.net) + (plan.edge > 0 ? 0.05 : 0) + (Bot.FLY_FAMILY.has(x.t.id) ? CFG.flyPref : 0) + (CFG.familyBias[`${fam} ${h}`] || 0);
     return { ...x, sc, plan, learned, conviction, rank, key, wall, fam, watch: watchVotes(x.t, signals), exp: e.exp, entry: { regime: e.lv.regime, flip: e.lv.flip, cw: e.lv.levels.CW?.price, pw: e.lv.levels.PW?.price, iv: e.iv.atm, rv: e.rv, sm: e.sm, vix: e.vix?.value } };
   }).sort((a, b) => b.rank - a.rank);
@@ -404,8 +408,8 @@ export function snapshot() {
   return { cfg: CFG, state, equity: equityNow(), openRisk: openRisk(), now: Date.now(), et: et() };
 }
 
-export function start({ getChain, getCandles, getGamma, getFlow, getQuant, dir }) {
-  ctx = { getChain, getCandles, getGamma, getFlow, getQuant, dir };
+export function start({ getChain, getCandles, getGamma, getFlow, getQuant, getPrior, dir }) {
+  ctx = { getChain, getCandles, getGamma, getFlow, getQuant, getPrior, dir };
   Object.assign(Bot.EXIT, CFG.exit);
   load();
   save();

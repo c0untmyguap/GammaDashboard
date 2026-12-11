@@ -18,14 +18,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { buildMarket } from './public/js/data.js';
-import { computeLevels, groupExps } from './public/js/levels.js';
 import { createSchwab } from './schwab.mjs';
 import { startArchive } from './archive.mjs';
 import { startFlow } from './flow.mjs';
 import { startRanker } from './ranker.mjs';
 import { startReview } from './review.mjs';
 import { startLearner } from './learner.mjs';
+import { gammaOf, esChainOf, basisOf } from './gamma.mjs';
+import { makePrior } from './prior.mjs';
 import { startBounce } from './bounce.mjs';
 import { makeQuant } from './quant.mjs';
 import { startQuantCompare } from './quantcompare.mjs';
@@ -126,42 +126,21 @@ async function getCboeChain(sym) {
 async function getEsBasis() {
   return cached('basis:ES', 60_000, async () => {
     const [es, spx] = await Promise.all([getCandles('ES', '5m'), getCandles('SPX', '5m')]);
-    const sp = new Map(spx.candles.map((c) => [c.time, c.close]));
-    const diffs = es.candles.filter((c) => sp.has(c.time)).slice(-6).map((c) => c.close - sp.get(c.time)).sort((a, b) => a - b);
-    if (!diffs.length) throw new Error('No overlapping ES/SPX bars for the basis');
-    const last = es.candles[es.candles.length - 1];
-    return { basis: diffs[Math.floor(diffs.length / 2)], es: last.close, esTime: last.time };
+    const b = basisOf(es, spx);
+    if (!b) throw new Error('No overlapping ES/SPX bars for the basis');
+    return b;
   });
 }
 
-// CME doesn't publish ES options data for free, so /ES gamma = SPX gamma shifted by the ES-SPX basis.
+// CME doesn't publish ES options data for free, so /ES gamma = SPX gamma shifted by the ES-SPX basis (gamma.mjs).
 async function getEsChain() {
   const [spx, b] = await Promise.all([getCachedChain('SPX'), getEsBasis()]);
-  const shift = Math.round(b.basis * 4) / 4; // ES ticks in 0.25s
-  const q = spx.quote;
-  return {
-    ...spx, symbol: 'ES', basis: shift,
-    // Spot is SPX-equivalent (SPX + basis) so ES levels are exactly SPX levels + basis; es_last is the live future.
-    quote: { ...q, symbol: 'ES', current_price: q.current_price + shift, close: q.close + shift, prev_day_close: q.prev_day_close + shift, spx_price: q.current_price, basis: shift, es_last: b.es },
-    contracts: spx.contracts.map((c) => { const x = c.slice(); x[2] = c[2] + shift; return x; }),
-  };
+  return esChainOf(spx, b.basis, b.es);
 }
 
 // Compact gamma levels per expiration set, computed server-side (used by the bot, the trader and the index panel).
 async function getGamma(sym) {
-  return cached(`gamma:${sym}`, 60_000, async () => {
-    const raw = await getCachedChain(sym);
-    const mkt = buildMarket(raw);
-    const groups = {};
-    for (const g of ['daily', 'next', 'weekly', 'monthly']) {
-      const ex = groupExps(mkt, g, []);
-      if (!ex.length) continue;
-      const r = computeLevels(mkt, ex);
-      if (!r.total) continue; // Schwab sends zero open interest for some index expirations overnight: unknown, not "positive gamma"
-      groups[g] = { regime: r.regime, total: r.total, flip: r.flip, em: r.em, exps: ex, levels: Object.fromEntries(Object.entries(r.levels).map(([k, v]) => [k, v.price])) };
-    }
-    return { symbol: sym, spot: mkt.spot, timestamp: raw.timestamp, basis: raw.basis ?? null, groups };
-  });
+  return cached(`gamma:${sym}`, 60_000, async () => gammaOf(await getCachedChain(sym)));
 }
 
 const INTERVALS = { '1m': ['1m', '1d'], '5m': ['5m', '5d'], '15m': ['15m', '1mo'], '15m60': ['15m', '60d'], '5m60': ['5m', '60d'], '1h': ['60m', '3mo'], '1d': ['1d', '1y'] };
@@ -326,6 +305,7 @@ function startTrader() {
         getGamma,
         getFlow: flow.status,
         getQuant,
+        getPrior: makePrior({ dir: DATA_DIR }),
         dir: DATA_DIR,
       });
       ranker = startRanker({ dir: DATA_DIR, getCandles: cachedCandles, getHistory, getContext: trader.context });
