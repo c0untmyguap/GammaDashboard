@@ -222,6 +222,7 @@ export function rebuildDecision(bundle, h, at, takenId) {
 function recordDecision(d) {
   try {
     const f = path.join(ctx.dir, 'decisions', `${d.date}.json`);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
     const all = readJson(f) || {};
     all[d.h] = d;
     writeJson(f, all);
